@@ -1,0 +1,286 @@
+// @ts-check
+/**
+ * Review service: turns DSH's per-turn change records into material an editor
+ * can diff.
+ *
+ * DSH serves comparisons as **hunks only** (`workspaceChanges.diff`), while a
+ * native diff editor needs two complete texts. So we read the current file
+ * from disk and reconstruct the turn-start text by reverse-applying the hunks.
+ *
+ * That reconstruction is verified line by line: a hunk's context and `+` lines
+ * must match the on-disk text exactly, otherwise we return `exact: false`
+ * rather than present a plausible-but-wrong baseline.
+ */
+
+import fs from 'node:fs'
+import path from 'node:path'
+
+/** Refuse to diff anything larger than this; the recorder caps at 2 MiB too. */
+const MAX_FILE_BYTES = 4 * 1024 * 1024
+
+/**
+ * Rebuild the turn-start text from the turn-end text and its hunks.
+ *
+ * @param {string} afterText
+ * @param {Array<{ newStart: number, lines: string[] }>} hunks
+ * @returns {{ text: string | null, exact: boolean }}
+ */
+export function reconstructBaseline(afterText, hunks) {
+  const after = afterText.split('\n')
+  /** @type {string[]} */
+  const before = []
+  let cursor = 0
+
+  for (const hunk of hunks ?? []) {
+    const start = Math.max(0, Number(hunk.newStart ?? 1) - 1)
+    if (start < cursor) return { text: null, exact: false }
+
+    while (cursor < start) {
+      const line = after[cursor]
+      if (line === undefined) return { text: null, exact: false }
+      before.push(line)
+      cursor += 1
+    }
+
+    for (const raw of hunk.lines ?? []) {
+      const kind = raw.charAt(0)
+      const body = raw.slice(1)
+      if (kind === '+') {
+        if (after[cursor] !== body) return { text: null, exact: false }
+        cursor += 1
+        continue
+      }
+      if (kind === '-') {
+        before.push(body)
+        continue
+      }
+      if (kind !== ' ' && kind !== '') return { text: null, exact: false }
+      if (after[cursor] !== body) return { text: null, exact: false }
+      before.push(body)
+      cursor += 1
+    }
+  }
+
+  while (cursor < after.length) {
+    const line = after[cursor]
+    if (line === undefined) break
+    before.push(line)
+    cursor += 1
+  }
+
+  return { text: before.join('\n'), exact: true }
+}
+
+/**
+ * @param {object} deps
+ * @param {any} deps.ctx
+ * @param {(level: 'info'|'warn'|'error', message: string) => void} deps.log
+ */
+export function createReviewService({ ctx, log }) {
+  /** @type {Map<string, Map<number, number>>} sessionId -> turn -> event seq */
+  const turns = new Map()
+
+  /**
+   * The announcement event's seq is the key every review lookup needs.
+   *
+   * @param {string} sessionId
+   * @param {number} seq
+   * @param {unknown} data
+   */
+  function remember(sessionId, seq, data) {
+    const turn = Number(/** @type {any} */ (data)?.turn)
+    if (!Number.isFinite(turn)) return
+    let byTurn = turns.get(sessionId)
+    if (!byTurn) {
+      byTurn = new Map()
+      turns.set(sessionId, byTurn)
+    }
+    byTurn.set(turn, Number(seq))
+  }
+
+  /** @param {any} sessionId */
+  function forget(sessionId) {
+    turns.delete(String(sessionId))
+  }
+
+  function reset() {
+    turns.clear()
+  }
+
+  /**
+   * @param {any} sessionId
+   * @param {number | undefined} turn
+   * @returns {number}
+   */
+  function resolveSeq(sessionId, turn) {
+    const byTurn = turns.get(sessionId)
+    if (!byTurn || byTurn.size === 0) {
+      throw Object.assign(
+        new Error('No recorded workspace/changes for this session yet. Ask the agent to modify a file first.'),
+        { code: 'NO_CHANGES' },
+      )
+    }
+    if (turn === undefined || turn === null) {
+      const latest = [...byTurn.keys()].sort((a, b) => a - b).at(-1)
+      return /** @type {number} */ (byTurn.get(/** @type {number} */ (latest)))
+    }
+    const seq = byTurn.get(Number(turn))
+    if (seq === undefined) {
+      throw Object.assign(new Error(`Turn ${turn} recorded no workspace changes`), { code: 'UNKNOWN_TURN' })
+    }
+    return seq
+  }
+
+  /** @returns {any} */
+  function requireRecorder() {
+    const service = typeof ctx?.get === 'function' ? ctx.get('workspaceChanges') : undefined
+    if (!service || typeof service.summary !== 'function' || typeof service.diff !== 'function') {
+      throw Object.assign(
+        new Error('This composition mounts no @deepseek-ai/dsh-workspace-changes plugin, so reviews are unavailable.'),
+        { code: 'NO_RECORDER' },
+      )
+    }
+    return service
+  }
+
+  return {
+    remember,
+    forget,
+    reset,
+
+    /**
+     * @param {{ sessionId: string, turn?: number }} params
+     */
+    summary({ sessionId, turn }) {
+      const recorder = requireRecorder()
+      const seq = resolveSeq(sessionId, turn)
+      const raw = recorder.summary(sessionId, seq)
+      if (!raw) throw Object.assign(new Error('The change summary is no longer held by the Host'), { code: 'GONE' })
+
+      return {
+        sessionId,
+        turn: Number(raw.turn),
+        cwd: String(raw.cwd ?? ''),
+        total: Number(raw.total ?? raw.files?.length ?? 0),
+        added: Number(raw.added ?? 0),
+        deleted: Number(raw.deleted ?? 0),
+        files: (raw.files ?? []).map(mapFile),
+      }
+    },
+
+    /**
+     * @param {{ sessionId: string, turn?: number, path: string }} params
+     */
+    async diff({ sessionId, turn, path: target }) {
+      const recorder = requireRecorder()
+      const seq = resolveSeq(sessionId, turn)
+      const raw = recorder.summary(sessionId, seq)
+      if (!raw) throw Object.assign(new Error('The change summary is no longer held by the Host'), { code: 'GONE' })
+
+      const index = (raw.files ?? []).findIndex(
+        (/** @type {any} */ file) => file.path === target || file.display === target,
+      )
+      if (index < 0) throw Object.assign(new Error(`No changed file matches ${target}`), { code: 'UNKNOWN_FILE' })
+
+      const comparison = await recorder.diff(sessionId, seq, index, new AbortController().signal)
+      if (!comparison) throw Object.assign(new Error('The comparison is no longer available'), { code: 'GONE' })
+
+      const file = raw.files[index]
+      const display = String(comparison.display ?? file.display ?? file.path)
+
+      if (comparison.kind !== 'text') {
+        return {
+          path: String(file.path),
+          display,
+          kind: /** @type {'binary' | 'oversized'} */ (comparison.kind),
+          baseline: null,
+          current: null,
+          hunks: [],
+          coarse: false,
+          exact: false,
+        }
+      }
+
+      const absolute = path.isAbsolute(file.path) ? file.path : path.resolve(String(raw.cwd ?? ''), file.path)
+      const current = readText(absolute)
+      const before = Boolean(comparison.before)
+      const after = Boolean(comparison.after)
+
+      // A file that no longer exists has no on-disk side to reconstruct from.
+      if (current === null) {
+        return {
+          path: String(file.path),
+          display,
+          before,
+          after,
+          kind: 'text',
+          baseline: null,
+          current: null,
+          hunks: comparison.hunks ?? [],
+          coarse: Boolean(comparison.coarse),
+          exact: false,
+        }
+      }
+
+      // Newly added: the baseline is the empty file, and that is exact.
+      if (!before) {
+        return {
+          path: String(file.path),
+          display,
+          before,
+          after,
+          kind: 'text',
+          baseline: '',
+          current,
+          hunks: comparison.hunks ?? [],
+          coarse: Boolean(comparison.coarse),
+          exact: true,
+        }
+      }
+
+      const rebuilt = reconstructBaseline(current, comparison.hunks ?? [])
+      if (!rebuilt.exact) {
+        log('warn', `baseline reconstruction failed for ${display}; reporting it as unverified`)
+      }
+
+      return {
+        path: String(file.path),
+        display,
+        before,
+        after,
+        kind: 'text',
+        baseline: rebuilt.text,
+        current,
+        hunks: comparison.hunks ?? [],
+        coarse: Boolean(comparison.coarse),
+        exact: rebuilt.exact,
+      }
+    },
+  }
+}
+
+/** @param {any} file */
+function mapFile(file) {
+  return {
+    path: String(file.path),
+    display: String(file.display ?? file.path),
+    insertions: Number(file.added ?? 0),
+    deletions: Number(file.deleted ?? 0),
+    ...(file.binary ? { binary: true } : {}),
+    ...(file.oversized ? { oversized: true } : {}),
+  }
+}
+
+/**
+ * @param {string} absolute
+ * @returns {string | null}
+ */
+function readText(absolute) {
+  try {
+    const stat = fs.statSync(absolute)
+    if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return null
+    return fs.readFileSync(absolute, 'utf8')
+  } catch {
+    return null
+  }
+}

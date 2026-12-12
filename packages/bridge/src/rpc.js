@@ -24,8 +24,6 @@ const NOT_IMPLEMENTED = new Set([
   'session/history',
   'model/list',
   'session/selectModel',
-  'review/summary',
-  'review/diff',
   'review/accept',
   'review/reject',
   'checkpoint/restore',
@@ -44,13 +42,14 @@ const NOT_IMPLEMENTED = new Set([
  * @property {ReturnType<typeof import('./context.js').createContextStore>} contextStore
  * @property {ReturnType<typeof import('./sessions.js').createSessionService>} sessions
  * @property {ReturnType<typeof import('./approvals.js').createApprovalBroker>} approvals
+ * @property {ReturnType<typeof import('./review.js').createReviewService>} review
  * @property {ReturnType<typeof import('./adapters/index.js').createAdapterRegistry>} adapters
  */
 
 /**
  * @param {DispatcherDeps} deps
  */
-export function createDispatcher({ log, getContext, contextStore, sessions, approvals, adapters }) {
+export function createDispatcher({ log, getContext, contextStore, sessions, approvals, review, adapters }) {
   /**
    * @param {string} line
    * @param {(message: unknown) => void} reply
@@ -179,6 +178,31 @@ export function createDispatcher({ log, getContext, contextStore, sessions, appr
     if (method === 'session/prompt') {
       if (params?.context) contextStore.update(params.context)
       reply(resultResponse(id, await sessions.prompt(params)))
+      return
+    }
+
+    if (method === 'review/summary') {
+      const sessionId = String(params?.sessionId ?? '')
+      if (!sessions.isOwned(sessionId)) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'review/summary requires a session this bridge owns'))
+        return
+      }
+      reply(resultResponse(id, review.summary({ sessionId, turn: params?.turn })))
+      return
+    }
+
+    if (method === 'review/diff') {
+      const sessionId = String(params?.sessionId ?? '')
+      const target = String(params?.path ?? '')
+      if (!sessions.isOwned(sessionId)) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'review/diff requires a session this bridge owns'))
+        return
+      }
+      if (!target) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'review/diff requires a path'))
+        return
+      }
+      reply(resultResponse(id, await review.diff({ sessionId, turn: params?.turn, path: target })))
       return
     }
 

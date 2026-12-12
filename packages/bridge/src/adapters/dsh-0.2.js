@@ -43,19 +43,22 @@ export function matches(version) {
 }
 
 /**
- * @param {{ version: string | null }} context
+ * @param {{ version: string | null, hasWorkspaceChanges?: boolean }} context
  * @returns {import('@stirrup/protocol').Capabilities}
  */
-function capabilitiesFor({ version }) {
+function capabilitiesFor({ version, hasWorkspaceChanges }) {
   return {
     ...CAPABILITIES,
     // `dshVersion` is true only when we could actually read it.
     dshVersion: version !== null,
+    // Review methods exist in this build, but they can only answer when the
+    // composition actually mounts the recorder.
+    workspaceChanges: Boolean(hasWorkspaceChanges),
   }
 }
 
 /**
- * @param {{ version: string | null }} context
+ * @param {{ version: string | null, hasWorkspaceChanges?: boolean }} context
  */
 export function createDsh02Adapter(context) {
   return {

@@ -170,24 +170,34 @@ export interface SessionListResult {
 // Review
 // ---------------------------------------------------------------------------
 
-export type FileStatus = 'added' | 'modified' | 'deleted'
-
+/**
+ * One file changed during a turn. Mirrors DSH's `WorkspaceChangedFile`:
+ * there is no added/modified/deleted flag here — existence at each end is a
+ * property of the comparison (`FileDiff.before` / `.after`).
+ */
 export interface ChangedFile {
   /** Absolute path. */
   path: string
-  /** Workspace-relative display path, slash-separated. */
+  /** Display path, slash-separated, relative to the session cwd where possible. */
   display: string
-  status: FileStatus
   insertions: number
   deletions: number
+  /** git reported the file as binary, or a captured side holds a NUL byte. */
+  binary?: boolean
+  /** A side exceeded the recorder's `maxFileBytes`; no comparison is available. */
   oversized?: boolean
 }
 
 export interface ReviewSummary {
   sessionId: string
   turn: number
+  /** The session working directory `path` values are relative to. */
+  cwd: string
   files: ChangedFile[]
+  /** Complete changed-file count, including files omitted by the recorder's cap. */
   total: number
+  added: number
+  deleted: number
 }
 
 export interface Hunk {
@@ -202,12 +212,26 @@ export interface Hunk {
 
 export interface FileDiff {
   path: string
+  display: string
+  /** The file existed at turn start / at turn end. Present for text comparisons only. */
+  before?: boolean
+  after?: boolean
+  kind: 'text' | 'binary' | 'oversized'
+  /**
+   * Turn-start text. Reconstructed by reverse-applying `hunks` to the current
+   * file, because DSH serves comparisons as hunks only.
+   */
   baseline: string | null
+  /** Current on-disk text at review time. */
   current: string | null
   hunks: Hunk[]
-  binary?: boolean
-  /** Comparison degraded to whole-file replacement (timeout). */
-  coarse?: boolean
+  /** The comparison degraded to whole-file replacement (its own timeout). */
+  coarse: boolean
+  /**
+   * False when reconstruction could not be verified line by line — the caller
+   * must not present an unverified baseline as fact.
+   */
+  exact: boolean
 }
 
 export interface ReviewFileParams {

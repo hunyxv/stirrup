@@ -26,6 +26,7 @@ function parseArgs(argv) {
     socket: undefined,
     dumpAll: false,
     approve: false,
+    review: false,
   }
   for (let i = 2; i < argv.length; i += 1) {
     const key = argv[i]
@@ -36,6 +37,7 @@ function parseArgs(argv) {
     else if (key === '--seconds') (options.seconds = Number(value)), (i += 1)
     else if (key === '--socket') (options.socket = value), (i += 1)
     else if (key === '--approve') options.approve = true
+    else if (key === '--review') options.review = true
     else if (key === '--dump-all') options.dumpAll = true
   }
   return options
@@ -214,6 +216,38 @@ const assistantText = events
 if (assistantText) {
   say('\n--- assistant ---')
   say(`  ${assistantText.slice(0, 800)}`)
+}
+
+if (options.review) {
+  say('\n--- review ---')
+  const summary = await request('review/summary', { sessionId }).catch((error) => ({ error: { message: String(error) } }))
+  if (summary.error) {
+    say(`  summary failed: ${summary.error.message}`)
+  } else {
+    const result = summary.result
+    say(`  turn=${result.turn} total=${result.total} +${result.added}/-${result.deleted} cwd=${result.cwd}`)
+    for (const file of result.files.slice(0, 4)) {
+      say(`  file ${file.display} +${file.insertions}/-${file.deletions}`)
+      const diff = await request('review/diff', { sessionId, path: file.path }).catch((error) => ({
+        error: { message: String(error) },
+      }))
+      if (diff.error) {
+        say(`    diff failed: ${diff.error.message}`)
+        continue
+      }
+      const r = diff.result
+      say(
+        `    kind=${r.kind} exact=${r.exact} coarse=${r.coarse} ` +
+          `baseline=${r.baseline === null ? 'null' : `${r.baseline.length}B`} ` +
+          `current=${r.current === null ? 'null' : `${r.current.length}B`} hunks=${r.hunks.length}`,
+      )
+      if (r.exact && typeof r.baseline === 'string') {
+        const target = path.join(os.tmpdir(), `stirrup-baseline-${path.basename(r.display)}`)
+        fs.writeFileSync(target, r.baseline)
+        say(`    baseline → ${target}`)
+      }
+    }
+  }
 }
 
 say(`\nturnEnded=${sawTurnEnd}  events=${events.length}`)

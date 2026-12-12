@@ -14,6 +14,7 @@ import { createApprovalBroker } from './src/approvals.js'
 import { createContextStore } from './src/context.js'
 import { installContextInjection } from './src/context-inject.js'
 import { createDispatcher } from './src/rpc.js'
+import { createReviewService } from './src/review.js'
 import { createSessionService } from './src/sessions.js'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -36,6 +37,7 @@ export const inject = ['agents']
  * @property {(execute: () => (() => void) | void) => void} effect
  * @property {(event: string, listener: (...args: any[]) => any) => (() => void) | void} on
  * @property {{ create: (options: any) => Promise<any>, resume: (options: any) => Promise<any> }} agents
+ * @property {(name: string) => any} [get] Optional-service soft lookup.
  */
 
 /**
@@ -49,7 +51,11 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => {
     const contextStore = createContextStore({ log: options.log })
-    const adapters = createAdapterRegistry({ log: options.log })
+    const review = createReviewService({ ctx, log: options.log })
+    const adapters = createAdapterRegistry({
+      log: options.log,
+      hasWorkspaceChanges: Boolean(typeof ctx.get === 'function' ? ctx.get('workspaceChanges') : undefined),
+    })
 
     // The transport needs the dispatcher; the dispatcher needs sessions; sessions
     // push notifications through the transport. One indirection breaks the cycle.
@@ -80,6 +86,7 @@ export function apply(ctx, config = {}) {
       defaultModel: options.defaultModel,
       broker: approvals,
       agentPreset: options.agentPreset,
+      onWorkspaceChanges: (sessionId, seq, data) => review.remember(sessionId, seq, data),
     })
 
     const dispatcher = createDispatcher({
@@ -88,6 +95,7 @@ export function apply(ctx, config = {}) {
       contextStore,
       sessions,
       approvals,
+      review,
       adapters,
     })
 
@@ -121,6 +129,7 @@ export function apply(ctx, config = {}) {
     return () => {
       stopInjection()
       approvals.releaseAll()
+      review.reset()
       sessions.dispose()
       server.dispose()
     }

@@ -35,12 +35,21 @@ import crypto from 'node:crypto'
  * @property {ModelChoice | null} defaultModel
  * @property {ReturnType<typeof import('./approvals.js').createApprovalBroker>} [broker]
  * @property {string | null} [agentPreset]
+ * @property {(sessionId: string, seq: number, data: unknown) => void} [onWorkspaceChanges]
  */
 
 /**
  * @param {SessionDeps} deps
  */
-export function createSessionService({ ctx, log, broadcast, defaultModel, broker, agentPreset = 'standard' }) {
+export function createSessionService({
+  ctx,
+  log,
+  broadcast,
+  defaultModel,
+  broker,
+  agentPreset = 'standard',
+  onWorkspaceChanges,
+}) {
   /** @type {Map<string, any>} sessionId -> AgentHandle */
   const owned = new Map()
   /** @type {Array<() => void>} */
@@ -83,15 +92,19 @@ export function createSessionService({ ctx, log, broadcast, defaultModel, broker
         ctx.on('session/event', (/** @type {any} */ session, /** @type {any} */ event) => {
           const sessionId = String(session?.id)
           if (!owned.has(sessionId)) return
+          const seq = Number(event?.seq ?? 0)
+          if (event?.type === 'workspace/changes') {
+            // The announcement's seq is the key every review lookup needs.
+            try {
+              onWorkspaceChanges?.(sessionId, seq, event?.data)
+            } catch (error) {
+              log('warn', `could not record workspace changes: ${String(error)}`)
+            }
+          }
           broadcast({
             jsonrpc: '2.0',
             method: 'session/event',
-            params: {
-              sessionId,
-              seq: Number(event?.seq ?? 0),
-              type: String(event?.type ?? 'unknown'),
-              data: event?.data ?? null,
-            },
+            params: { sessionId, seq, type: String(event?.type ?? 'unknown'), data: event?.data ?? null },
           })
         }),
 

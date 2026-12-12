@@ -55,11 +55,12 @@ export function readDshVersion() {
 /**
  * @param {object} options
  * @param {(level: 'info'|'warn'|'error', message: string) => void} options.log
+ * @param {boolean} [options.hasWorkspaceChanges] Whether the composition mounts the change recorder.
  */
-export function createAdapterRegistry({ log }) {
+export function createAdapterRegistry({ log, hasWorkspaceChanges = false }) {
   const version = readDshVersion()
 
-  const defaultAdapter = createDsh02Adapter({ version })
+  const defaultAdapter = createDsh02Adapter({ version, hasWorkspaceChanges })
 
   /** @type {ReturnType<typeof createDsh02Adapter>[]} */
   const adapters = [defaultAdapter]
