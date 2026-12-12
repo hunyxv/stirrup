@@ -15,6 +15,9 @@ import { createContextStore } from './src/context.js'
 import { installContextInjection } from './src/context-inject.js'
 import { createDispatcher } from './src/rpc.js'
 import { createSessionService } from './src/sessions.js'
+import fs from 'node:fs'
+import path from 'node:path'
+
 import { startServer, resolvePaths } from './src/transport.js'
 import { BRIDGE_VERSION, PROTOCOL_VERSION, SERVER_NAME } from './src/const.js'
 
@@ -53,10 +56,21 @@ export function apply(ctx, config = {}) {
     /** @type {{ broadcast: (message: unknown) => void, clientCount: () => number }} */
     const hub = { broadcast: () => {}, clientCount: () => 0 }
 
+    const paths = resolvePaths(options)
+    /** @param {Record<string, unknown>} state */
+    const writeState = (state) => {
+      try {
+        fs.writeFileSync(path.join(paths.dir, 'state.json'), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 })
+      } catch {
+        /* diagnostics only */
+      }
+    }
+
     const approvals = createApprovalBroker({
       log: options.log,
       broadcast: (message) => hub.broadcast(message),
       clientCount: () => hub.clientCount(),
+      onChange: (stats) => writeState({ approvals: stats, sessions: sessions.listOwned(), clients: hub.clientCount() }),
     })
 
     const sessions = createSessionService({
@@ -78,7 +92,7 @@ export function apply(ctx, config = {}) {
     })
 
     const server = startServer({
-      paths: resolvePaths(options),
+      paths,
       dispatch: dispatcher.handleLine,
       log: options.log,
     })

@@ -244,7 +244,16 @@ function createScopedSetup({ broker, sessionId, presetId, presets, log }) {
       }
     }
     if (broker && typeof agentCtx?.on === 'function') {
-      agentCtx.on('approval/request', broker.createAnswerer(sessionId))
+      const answerer = broker.createAnswerer(sessionId)
+      // `prepend` puts this ahead of the Desktop UI answerer, which is registered
+      // long before us; without it the app answers first and the editor never
+      // sees the question. Delegation is still guaranteed: every path we cannot
+      // serve calls next(), so the Desktop answerer keeps working.
+      try {
+        agentCtx.on('approval/request', answerer, { prepend: true })
+      } catch {
+        agentCtx.on('approval/request', answerer)
+      }
     }
   }
 }

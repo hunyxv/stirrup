@@ -25,11 +25,23 @@ const DEFAULT_TIMEOUT_MS = 300_000
  * @param {(message: unknown) => void} deps.broadcast
  * @param {() => number} deps.clientCount
  * @param {number} [deps.timeoutMs]
+ * @param {(stats: { answerers: number, seen: number, pending: number, last?: string }) => void} [deps.onChange]
  */
-export function createApprovalBroker({ log, broadcast, clientCount, timeoutMs = DEFAULT_TIMEOUT_MS }) {
+export function createApprovalBroker({ log, broadcast, clientCount, timeoutMs = DEFAULT_TIMEOUT_MS, onChange }) {
   /** @type {Map<string, (outcome: ApprovalOutcome | null) => void>} */
   const pending = new Map()
   let sequence = 0
+  /** Observability: written to `state.json` so a shell can tell what happened. */
+  /** @type {{ answerers: number, seen: number, pending: number, last?: string }} */
+  const stats = { answerers: 0, seen: 0, pending: 0 }
+  const publish = () => {
+    stats.pending = pending.size
+    try {
+      onChange?.({ ...stats })
+    } catch {
+      /* observability must never break approvals */
+    }
+  }
 
   /**
    * Builds the answerer for one session. Register it on that agent's scoped
@@ -40,7 +52,14 @@ export function createApprovalBroker({ log, broadcast, clientCount, timeoutMs = 
    * @returns {(req: any, next: () => Promise<ApprovalOutcome>) => Promise<ApprovalOutcome>}
    */
   function createAnswerer(sessionId, lifetime) {
+    stats.answerers += 1
+    publish()
+
     return async function answerer(req, next) {
+      stats.seen += 1
+      stats.last = `${req?.toolName ?? 'tool'}:${sessionId.slice(0, 8)}`
+      publish()
+
       /** @type {ApprovalOutcome} */
       let fallback
       try {
@@ -93,6 +112,8 @@ export function createApprovalBroker({ log, broadcast, clientCount, timeoutMs = 
         )
 
         const outcome = /** @type {ApprovalOutcome | null} */ (await decision)
+        stats.last = `${req?.toolName ?? 'tool'}:${outcome ?? 'delegated'}`
+        publish()
         if (outcome === null) return next()
         return outcome
       } catch (error) {
@@ -127,6 +148,10 @@ export function createApprovalBroker({ log, broadcast, clientCount, timeoutMs = 
 
     get pendingCount() {
       return pending.size
+    },
+
+    get stats() {
+      return { ...stats, pending: pending.size }
     },
   }
 }
