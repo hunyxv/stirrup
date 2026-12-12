@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Stirrup 桥接",
+    "description": "通过本机 Unix socket 把 DeepSeek Harness 的 Agent 会话、逐轮变更快照与审批能力提供给 Stirrup VS Code 扩展。",
+    "detail": "docs/DETAIL.md"
+  }
+}

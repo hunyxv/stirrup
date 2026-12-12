@@ -1,0 +1,309 @@
+// @ts-check
+/**
+ * Session service: owns the DSH agents this bridge created and forwards their
+ * facts to connected editors.
+ *
+ * The subscription shapes mirror the shipped SDK server
+ * (`@deepseek-ai/dsh-sdk-jsonrpc-server/src/server.ts`), which is the reference
+ * implementation for driving agents out-of-process:
+ *
+ *   ctx.on('session/event', (session, event) => …)
+ *   ctx.on('agent/status', ({ agent, status }) => …)
+ *   ctx.agents.create({ sessionId, meta: { cwd }, agentOptions })
+ *   handle.agent.followup({ content, source })
+ */
+
+import crypto from 'node:crypto'
+
+/**
+ * @typedef {object} SessionParams
+ * @property {string} sessionId
+ */
+
+/**
+ * @typedef {object} ModelChoice
+ * @property {string} provider
+ * @property {string} model
+ * @property {string} [reasoningEffort]
+ */
+
+/**
+ * @typedef {object} SessionDeps
+ * @property {any} ctx
+ * @property {(level: 'info'|'warn'|'error', message: string) => void} log
+ * @property {(message: unknown) => void} broadcast
+ * @property {ModelChoice | null} defaultModel
+ * @property {ReturnType<typeof import('./approvals.js').createApprovalBroker>} [broker]
+ * @property {string | null} [agentPreset]
+ */
+
+/**
+ * @param {SessionDeps} deps
+ */
+export function createSessionService({ ctx, log, broadcast, defaultModel, broker, agentPreset = 'standard' }) {
+  /** @type {Map<string, any>} sessionId -> AgentHandle */
+  const owned = new Map()
+  /** @type {Array<() => void>} */
+  let disposers = []
+
+  /**
+   * @param {string} sessionId
+   * @returns {any}
+   */
+  function requireHandle(sessionId) {
+    const handle = owned.get(sessionId)
+    if (!handle) throw new Error(`Unknown session: ${sessionId} (create it through session/create first)`)
+    return handle
+  }
+
+  /**
+   * @param {SessionParams & { model?: ModelChoice }} params
+   * @returns {any}
+   */
+  function resolveModel(params) {
+    const chosen = params.model ?? defaultModel ?? readHostDefaultModel(ctx)
+    if (!chosen || !chosen.provider || !chosen.model) {
+      throw new Error(
+        'No model route configured. Pass model:{provider,model} to session/create, ' +
+          'set provider/model on the stirrup-bridge plugin row, ' +
+          'or enable @deepseek-ai/dsh-agent-default-model in the profile.',
+      )
+    }
+    return chosen
+  }
+
+  return {
+    /** Subscribe to the harness event vocabulary. Call once, before serving. */
+    start() {
+      if (typeof ctx?.on !== 'function') {
+        log('warn', 'host exposes no ctx.on: session events will not be forwarded')
+        return () => this.dispose()
+      }
+      disposers = [
+        ctx.on('session/event', (/** @type {any} */ session, /** @type {any} */ event) => {
+          const sessionId = String(session?.id)
+          if (!owned.has(sessionId)) return
+          broadcast({
+            jsonrpc: '2.0',
+            method: 'session/event',
+            params: {
+              sessionId,
+              seq: Number(event?.seq ?? 0),
+              type: String(event?.type ?? 'unknown'),
+              data: event?.data ?? null,
+            },
+          })
+        }),
+
+        ctx.on('agent/status', (/** @type {any} */ payload) => {
+          const sessionId = String(payload?.agent?.session?.id)
+          if (!owned.has(sessionId)) return
+          broadcast({
+            jsonrpc: '2.0',
+            method: 'agent/status',
+            params: { sessionId, status: payload?.status === 'running' ? 'running' : 'idle' },
+          })
+        }),
+
+        ctx.on('agent/error', (/** @type {any} */ payload) => {
+          const sessionId = String(payload?.agent?.session?.id)
+          if (!owned.has(sessionId)) return
+          log('error', `session ${sessionId} agent error: ${String(payload?.error ?? 'unknown')}`)
+        }),
+      ]
+      return () => this.dispose()
+    },
+
+    /**
+     * @param {any} params
+     * @returns {Promise<{ sessionId: string }>}
+     */
+    async create(params) {
+      if (typeof params?.cwd !== 'string' || !params.cwd) {
+        throw Object.assign(new Error('session/create requires an absolute cwd'), { code: 'INVALID_PARAMS' })
+      }
+      const agentOptions = resolveModel(params)
+      const sessionId = String(params.sessionId ?? crypto.randomUUID())
+
+      if (owned.has(sessionId)) return { sessionId }
+
+      const handle = await ctx.agents.create({
+        sessionId,
+        // The Desktop composition keeps model-facing rows (tools, prompt
+        // sections) in *presets*, unlike the SDK composition's global layer.
+        // Without joining one, a programmatic agent gets no coding tools.
+        meta: { cwd: params.cwd, ...(agentPreset ? { agentPreset } : {}) },
+        agentOptions,
+        setup: createScopedSetup({ broker, sessionId, presetId: agentPreset, presets: readPresets(ctx), log }),
+      })
+
+      owned.set(sessionId, handle)
+      log('info', `session ${sessionId} created at ${params.cwd} (${agentOptions.provider}/${agentOptions.model})`)
+      return { sessionId }
+    },
+
+    /**
+     * @param {any} params
+     * @returns {Promise<{ sessionId: string }>}
+     */
+    async resume(params) {
+      const sessionId = String(params?.sessionId ?? '')
+      if (!sessionId) throw Object.assign(new Error('session/resume requires sessionId'), { code: 'INVALID_PARAMS' })
+      if (owned.has(sessionId)) return { sessionId }
+
+      const handle = await ctx.agents.resume({
+        resumeSessionId: sessionId,
+        ...(defaultModel ? { agentOptions: defaultModel } : {}),
+        setup: createScopedSetup({ broker, sessionId, presetId: null, presets: readPresets(ctx), log }),
+      })
+
+      owned.set(sessionId, handle)
+      log('info', `session ${sessionId} resumed`)
+      return { sessionId }
+    },
+
+    /**
+     * @param {any} params
+     * @returns {Promise<{ messageId: string }>}
+     */
+    async prompt(params) {
+      const sessionId = String(params?.sessionId ?? '')
+      const handle = requireHandle(sessionId)
+
+      const content = normalizeContent(params?.content)
+      if (content.length === 0) {
+        throw Object.assign(new Error('session/prompt requires at least one content block'), { code: 'INVALID_PARAMS' })
+      }
+
+      const messageId = crypto.randomUUID()
+      handle.agent.followup({
+        content,
+        source: { kind: 'user' },
+      })
+      return { messageId }
+    },
+
+    /**
+     * @param {any} params
+     * @returns {Promise<Record<string, never>>}
+     */
+    async cancel(params) {
+      const sessionId = String(params?.sessionId ?? '')
+      const handle = requireHandle(sessionId)
+      handle.agent.cancel({ kind: 'user' })
+      return {}
+    },
+
+    /**
+     * @param {string} sessionId
+     * @returns {boolean}
+     */
+    isOwned(sessionId) {
+      return owned.has(sessionId)
+    },
+
+    listOwned() {
+      return [...owned.keys()]
+    },
+
+    dispose() {
+      for (const dispose of disposers) {
+        try {
+          dispose()
+        } catch {
+          /* ignore */
+        }
+      }
+      disposers = []
+      owned.clear()
+    },
+  }
+}
+
+/**
+ * Composes the unpublished agent's scoped world before publication:
+ *   1. join the deployment's preset roster, which is where the Desktop keeps
+ *      model-facing rows (tools, prompt sections) — recording `meta.agentPreset`
+ *      alone only labels the session, it does not compose them;
+ *   2. install this session's approval answerer on the same scoped context.
+ *
+ * @param {object} deps
+ * @param {ReturnType<typeof import('./approvals.js').createApprovalBroker> | undefined} deps.broker
+ * @param {string} deps.sessionId
+ * @param {string | null} deps.presetId
+ * @param {{ mount: (ctx: any, id?: string) => Promise<unknown> } | undefined} deps.presets
+ * @param {(level: 'info'|'warn'|'error', message: string) => void} deps.log
+ */
+function createScopedSetup({ broker, sessionId, presetId, presets, log }) {
+  return async (/** @type {any} */ agentCtx) => {
+    if (presetId && presets && typeof presets.mount === 'function') {
+      try {
+        await presets.mount(agentCtx, presetId)
+      } catch (error) {
+        log('error', `could not join agent preset "${presetId}": ${String(error)}`)
+      }
+    }
+    if (broker && typeof agentCtx?.on === 'function') {
+      agentCtx.on('approval/request', broker.createAnswerer(sessionId))
+    }
+  }
+}
+
+/**
+ * `ctx.agentPresets` is a Cordis service; soft-look it up so a composition
+ * without a roster still works (the SDK/headless profiles have none).
+ *
+ * @param {any} ctx
+ */
+function readPresets(ctx) {
+  try {
+    const service = typeof ctx?.get === 'function' ? ctx.get('agentPresets') : undefined
+    if (service && typeof service.mount === 'function') return service
+  } catch {
+    /* optional */
+  }
+  return undefined
+}
+
+/**
+ * The host's own default route — the same one the Desktop GUI uses for new
+ * sessions. Consulted through `ctx.get()` (the documented soft-lookup pattern)
+ * so the bridge still works in compositions that do not mount it.
+ *
+ * @param {any} ctx
+ * @returns {ModelChoice | null}
+ */
+function readHostDefaultModel(ctx) {
+  try {
+    const service = typeof ctx?.get === 'function' ? ctx.get('agentDefaultModel') : undefined
+    const selection = typeof service?.currentSelection === 'function' ? service.currentSelection() : undefined
+    if (selection && typeof selection.provider === 'string' && typeof selection.model === 'string') {
+      return selection
+    }
+  } catch {
+    /* optional service: absence is not an error */
+  }
+  return null
+}
+
+/**
+ * @param {unknown} input
+ * @returns {Array<{ type: string, text?: string, uri?: string, name?: string }>}
+ */
+function normalizeContent(input) {
+  if (!Array.isArray(input)) return []
+  /** @type {Array<{ type: string, text?: string, uri?: string, name?: string }>} */
+  const out = []
+  for (const block of input) {
+    if (!block || typeof block !== 'object') continue
+    const item = /** @type {any} */ (block)
+    if (item.type === 'text' && typeof item.text === 'string' && item.text.trim()) {
+      out.push({ type: 'text', text: item.text })
+      continue
+    }
+    if (item.type === 'resource_link' && typeof item.uri === 'string') {
+      out.push({ type: 'resource_link', uri: item.uri, ...(typeof item.name === 'string' ? { name: item.name } : {}) })
+    }
+  }
+  return out
+}

@@ -1,0 +1,366 @@
+/**
+ * Stirrup wire protocol v1 — **types only**.
+ *
+ * This module is erased at compile time (`import type` / JSDoc), so neither the
+ * DSH-side bridge nor the VS Code extension takes a runtime dependency on it.
+ * Runtime framing and dispatch live in each package.
+ *
+ * The human-readable contract is `docs/protocol.md` — change that first, then here.
+ */
+
+/** Bumped only on breaking changes. Additive changes keep the same number. */
+export const PROTOCOL_VERSION = 1
+
+/** Stable identity reported by the bridge in `initialize`. */
+export const SERVER_NAME = 'stirrup'
+
+/** Capability flags. The extension MUST render by these, never assume. */
+export interface Capabilities {
+  /** `session/create | list | resume | prompt | history` implemented. */
+  sessions: boolean
+  /** `session/cancel` implemented. */
+  cancel: boolean
+  /** `checkpoint/restore` implemented (requires DSH `ctx.sessions.fork`). */
+  fork: boolean
+  /** `approval/request` round-trips to the panel. */
+  approvals: boolean
+  /** `question/ask` round-trips to the panel. */
+  questions: boolean
+  /** `review/summary | diff` implemented. */
+  workspaceChanges: boolean
+  /** Edits are staged before acceptance: rejecting has no side effect. */
+  stagedFs: boolean
+  /** `model/list` + `session/selectModel` implemented. */
+  modelSelection: boolean
+  /** `context/update` + `context/snapshot` implemented (editor context channel). */
+  editorContext: boolean
+  /** The bridge can report the running DSH version. */
+  dshVersion: boolean
+}
+
+export interface InitializeParams {
+  clientInfo: { name: string; version: string }
+  protocolVersion: number
+  workspace: { rootUri: string; name?: string }
+}
+
+export interface InitializeResult {
+  serverInfo: { name: typeof SERVER_NAME; version: string }
+  protocolVersion: number
+  capabilities: Capabilities
+  dsh: { version: string | null }
+}
+
+export interface PingParams {
+  echo?: string
+}
+
+export interface PingResult {
+  echo?: string
+  time: number
+}
+
+// ---------------------------------------------------------------------------
+// Context
+// ---------------------------------------------------------------------------
+
+/** `[startLine, endLine]`, 0-based. */
+export type LineRange = [number, number]
+
+/**
+ * What the editor knows. References only — DSH reads files itself, and sends
+ * whole contents only for buffers that are dirty on disk.
+ */
+export interface ContextEnvelope {
+  activeFile?: { path: string; languageId?: string; selection?: LineRange[] }
+  openEditors?: string[]
+  pinned?: Array<{ kind: 'file'; path: string }>
+  diagnostics?: Array<{
+    path: string
+    line: number
+    severity: 'error' | 'warning' | 'info' | 'hint'
+    message: string
+  }>
+  /** The one exception: unsaved buffers, invisible to DSH's disk reads. */
+  dirtyBuffers?: Array<{ path: string; content: string }>
+}
+
+// ---------------------------------------------------------------------------
+// Editor context (extension -> bridge, then injected into the next step)
+// ---------------------------------------------------------------------------
+
+export interface EditorDiagnostic {
+  path: string
+  line: number
+  severity: 'error' | 'warning' | 'info' | 'hint'
+  message: string
+}
+
+/**
+ * The live editor snapshot the bridge keeps. The extension sends a debounced
+ * full snapshot; the bridge renders it into one model-facing section.
+ */
+export interface EditorContext {
+  /** Absolute path of the active file. */
+  activeFile?: { path: string; languageId?: string; selection?: LineRange[] }
+  openEditors?: string[]
+  /** Bounded by the bridge (see MAX_DIAGNOSTICS). */
+  diagnostics?: EditorDiagnostic[]
+  workspaceFolders?: string[]
+  /** `Date.now()` at the extension side. */
+  updatedAt: number
+}
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+
+export interface ModelSelection {
+  provider: string
+  model: string
+  reasoningEffort?: string
+}
+
+export interface ModelInfo extends ModelSelection {
+  displayName?: string
+  contextWindow?: number
+}
+
+export type PromptContent =
+  | { type: 'text'; text: string }
+  | { type: 'resource_link'; uri: string; name?: string }
+
+export interface SessionCreateParams {
+  cwd: string
+  model?: ModelSelection
+  permissionPreset?: string
+}
+
+export interface SessionCreateResult {
+  sessionId: string
+}
+
+export interface SessionRefParams {
+  sessionId: string
+}
+
+export interface SessionPromptParams {
+  sessionId: string
+  content: PromptContent[]
+  context?: ContextEnvelope
+}
+
+export interface SessionPromptResult {
+  /** Durable inbox receipt only — not a turn or model result. */
+  messageId: string
+}
+
+export interface SessionSummary {
+  sessionId: string
+  title: string
+  cwd: string
+  updatedAt: number
+}
+
+export interface SessionListResult {
+  sessions: SessionSummary[]
+}
+
+// ---------------------------------------------------------------------------
+// Review
+// ---------------------------------------------------------------------------
+
+export type FileStatus = 'added' | 'modified' | 'deleted'
+
+export interface ChangedFile {
+  /** Absolute path. */
+  path: string
+  /** Workspace-relative display path, slash-separated. */
+  display: string
+  status: FileStatus
+  insertions: number
+  deletions: number
+  oversized?: boolean
+}
+
+export interface ReviewSummary {
+  sessionId: string
+  turn: number
+  files: ChangedFile[]
+  total: number
+}
+
+export interface Hunk {
+  oldStart: number
+  oldLines: number
+  newStart: number
+  newLines: number
+  header?: string
+  /** Unified-diff lines, each keeping its leading ` `, `+` or `-`. */
+  lines: string[]
+}
+
+export interface FileDiff {
+  path: string
+  baseline: string | null
+  current: string | null
+  hunks: Hunk[]
+  binary?: boolean
+  /** Comparison degraded to whole-file replacement (timeout). */
+  coarse?: boolean
+}
+
+export interface ReviewFileParams {
+  sessionId: string
+  turn: number
+  path: string
+}
+
+export interface ReviewResolveParams {
+  sessionId: string
+  turn: number
+  paths: string[]
+}
+
+/** `回退 = fork 一个新会话`; files and conversation rewind together. */
+export interface CheckpointRestoreParams {
+  sessionId: string
+  turn: number
+}
+
+export interface CheckpointRestoreResult {
+  /** The forked session that replaces the current one in the panel. */
+  sessionId: string
+  inheritedEventCount: number
+}
+
+// ---------------------------------------------------------------------------
+// Consent
+// ---------------------------------------------------------------------------
+
+export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled'
+
+export interface ApprovalRespondParams {
+  requestId: string
+  outcome: ApprovalOutcome
+}
+
+export interface QuestionAnswer {
+  id: string
+  selected: string[]
+  custom?: string
+}
+
+export interface QuestionRespondParams {
+  requestId: string
+  answers?: QuestionAnswer[]
+  cancelled?: boolean
+}
+
+// ---------------------------------------------------------------------------
+// Server → client notifications
+// ---------------------------------------------------------------------------
+
+export interface SessionEventNotification {
+  sessionId: string
+  seq: number
+  /** DSH session event type, e.g. `assistant/message`, `tool/call`. */
+  type: string
+  data: unknown
+}
+
+export interface AssistantDeltaNotification {
+  sessionId: string
+  messageId: string
+  index: number
+  text: string
+}
+
+export interface AgentStatusNotification {
+  sessionId: string
+  status: 'running' | 'idle'
+}
+
+export interface EditCapturedNotification {
+  sessionId: string
+  turn: number
+  path: string
+  /** Content before the first edit of this turn; null when newly created. */
+  baseline: string | null
+}
+
+export interface TurnChangesNotification {
+  sessionId: string
+  turn: number
+  files: ChangedFile[]
+  total: number
+}
+
+export interface ApprovalRequestNotification {
+  requestId: string
+  sessionId: string
+  toolName: string
+  callId?: string
+  reason?: string
+}
+
+export interface QuestionAskNotification {
+  requestId: string
+  sessionId: string
+  questions: Array<{
+    id: string
+    question: string
+    header?: string
+    multiSelect?: boolean
+    options?: Array<{ label: string; description?: string }>
+  }>
+}
+
+// ---------------------------------------------------------------------------
+// Method tables
+// ---------------------------------------------------------------------------
+
+/** client → bridge */
+export interface ClientRequests {
+  initialize: { params: InitializeParams; result: InitializeResult }
+  ping: { params: PingParams; result: PingResult }
+  'session/create': { params: SessionCreateParams; result: SessionCreateResult }
+  'session/list': { params: Record<string, never>; result: SessionListResult }
+  'session/resume': { params: SessionRefParams; result: SessionCreateResult }
+  'session/prompt': { params: SessionPromptParams; result: SessionPromptResult }
+  'session/cancel': { params: SessionRefParams; result: Record<string, never> }
+  'session/history': {
+    params: SessionRefParams & { cursor?: number }
+    result: { events: SessionEventNotification[]; nextCursor?: number }
+  }
+  'model/list': { params: Record<string, never>; result: { models: ModelInfo[] } }
+  'session/selectModel': { params: SessionRefParams & { model: ModelSelection }; result: Record<string, never> }
+  'review/summary': { params: SessionRefParams & { turn: number }; result: ReviewSummary }
+  'review/diff': { params: ReviewFileParams; result: FileDiff }
+  'review/accept': { params: ReviewResolveParams; result: Record<string, never> }
+  'review/reject': { params: ReviewResolveParams; result: Record<string, never> }
+  'checkpoint/restore': { params: CheckpointRestoreParams; result: CheckpointRestoreResult }
+  'context/snapshot': { params: Record<string, never>; result: { context: EditorContext | null } }
+  'approval/respond': { params: ApprovalRespondParams; result: Record<string, never> }
+  'question/respond': { params: QuestionRespondParams; result: Record<string, never> }
+}
+
+/** client → bridge, no reply expected */
+export interface ClientNotifications {
+  'context/update': EditorContext
+}
+
+/** bridge → client */
+export interface ServerNotifications {
+  'session/event': SessionEventNotification
+  'assistant/delta': AssistantDeltaNotification
+  'agent/status': AgentStatusNotification
+  'edit/captured': EditCapturedNotification
+  'turn/changes': TurnChangesNotification
+  'approval/request': ApprovalRequestNotification
+  'question/ask': QuestionAskNotification
+}
+
+export type ClientMethod = keyof ClientRequests
+export type ClientNotificationMethod = keyof ClientNotifications
+export type ServerNotificationMethod = keyof ServerNotifications

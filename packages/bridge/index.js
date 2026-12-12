@@ -1,0 +1,147 @@
+// @ts-check
+/**
+ * Stirrup bridge — the DSH-side half of the protocol.
+ *
+ * Deliberately **zero-dependency and build-free**: it is installed straight from
+ * this repository's subdirectory, so a build step or a runtime dependency would
+ * only add install failure modes (and `approvedBuilds` prompts).
+ *
+ * Everything here uses Node built-ins only.
+ */
+
+import { createAdapterRegistry } from './src/adapters/index.js'
+import { createApprovalBroker } from './src/approvals.js'
+import { createContextStore } from './src/context.js'
+import { installContextInjection } from './src/context-inject.js'
+import { createDispatcher } from './src/rpc.js'
+import { createSessionService } from './src/sessions.js'
+import { startServer, resolvePaths } from './src/transport.js'
+import { BRIDGE_VERSION, PROTOCOL_VERSION, SERVER_NAME } from './src/const.js'
+
+export const name = 'stirrup'
+
+/**
+ * Cordis requirement: a plugin may not read a service without declaring it.
+ * (`cannot get property "agents" without inject` is the failure otherwise.)
+ */
+export const inject = ['agents']
+
+/**
+ * The slice of the Cordis `ctx` this plugin relies on.
+ *
+ * @typedef {object} HostContext
+ * @property {(execute: () => (() => void) | void) => void} effect
+ * @property {(event: string, listener: (...args: any[]) => any) => (() => void) | void} on
+ * @property {{ create: (options: any) => Promise<any>, resume: (options: any) => Promise<any> }} agents
+ */
+
+/**
+ * Host plugin entry point.
+ *
+ * @param {HostContext} ctx
+ * @param {Record<string, unknown>} [config]
+ */
+export function apply(ctx, config = {}) {
+  const options = normalizeOptions(config)
+
+  ctx.effect(() => {
+    const contextStore = createContextStore({ log: options.log })
+    const adapters = createAdapterRegistry({ log: options.log })
+
+    // The transport needs the dispatcher; the dispatcher needs sessions; sessions
+    // push notifications through the transport. One indirection breaks the cycle.
+    /** @type {{ broadcast: (message: unknown) => void, clientCount: () => number }} */
+    const hub = { broadcast: () => {}, clientCount: () => 0 }
+
+    const approvals = createApprovalBroker({
+      log: options.log,
+      broadcast: (message) => hub.broadcast(message),
+      clientCount: () => hub.clientCount(),
+    })
+
+    const sessions = createSessionService({
+      ctx,
+      log: options.log,
+      broadcast: (message) => hub.broadcast(message),
+      defaultModel: options.defaultModel,
+      broker: approvals,
+      agentPreset: options.agentPreset,
+    })
+
+    const dispatcher = createDispatcher({
+      log: options.log,
+      getContext: () => ctx,
+      contextStore,
+      sessions,
+      approvals,
+      adapters,
+    })
+
+    const server = startServer({
+      paths: resolvePaths(options),
+      dispatch: dispatcher.handleLine,
+      log: options.log,
+    })
+
+    hub.broadcast = server.broadcast
+    hub.clientCount = server.clientCount
+    sessions.start()
+
+    const stopInjection = installContextInjection({
+      ctx,
+      contextStore,
+      isOwned: (sessionId) => sessions.isOwned(sessionId),
+      log: options.log,
+      enabled: options.injectContext,
+    })
+
+    const adapter = adapters.current()
+    options.log(
+      'info',
+      `stirrup bridge ${BRIDGE_VERSION} (protocol v${PROTOCOL_VERSION}) ` +
+        `adapter=${adapter.id} dsh=${adapters.version ?? 'unknown'} ` +
+        `model=${options.defaultModel ? `${options.defaultModel.provider}/${options.defaultModel.model}` : 'unset'} ` +
+        `preset=${options.agentPreset ?? 'none'}`,
+    )
+
+    return () => {
+      stopInjection()
+      approvals.releaseAll()
+      sessions.dispose()
+      server.dispose()
+    }
+  })
+}
+
+/**
+ * @param {Record<string, unknown>} config
+ */
+function normalizeOptions(config) {
+  const level = typeof config.logLevel === 'string' ? config.logLevel : 'warn'
+  const socketPath = typeof config.socketPath === 'string' ? config.socketPath : undefined
+
+  const provider = typeof config.provider === 'string' ? config.provider : undefined
+  const model = typeof config.model === 'string' ? config.model : undefined
+  const reasoningEffort = typeof config.reasoningEffort === 'string' ? config.reasoningEffort : undefined
+  const agentPreset = typeof config.agentPreset === 'string' ? config.agentPreset : 'standard'
+  const defaultModel =
+    provider && model ? { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) } : null
+
+  /** @type {(level: 'info'|'warn'|'error', message: string) => void} */
+  const log = (lvl, message) => {
+    if (lvl === 'info' && level !== 'info') return
+    const line = `[${SERVER_NAME}] ${message}`
+    if (lvl === 'error') console.error(line)
+    else if (lvl === 'warn') console.warn(line)
+    else console.log(line)
+  }
+
+  return {
+    socketPath,
+    logLevel: level,
+    defaultModel,
+    agentPreset,
+    injectContext: config.injectContext !== false,
+    log,
+  }
+}

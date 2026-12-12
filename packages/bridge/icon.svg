@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Stirrup">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4d7cfe"/>
+      <stop offset="1" stop-color="#7a5cff"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="#0d1220"/>
+  <path d="M58 18h12v26H58z" fill="url(#g)"/>
+  <path d="M64 34c-16 0-28 12-28 28v22c0 15 12 26 28 26s28-11 28-26V62c0-16-12-28-28-28zm0 12c9 0 16 7 16 16v22c0 8-7 14-16 14s-16-6-16-14V62c0-9 7-16 16-16z" fill="url(#g)"/>
+  <rect x="46" y="88" width="36" height="7" rx="3.5" fill="#8fa6ff"/>
+</svg>

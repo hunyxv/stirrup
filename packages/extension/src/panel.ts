@@ -1,0 +1,257 @@
+import * as vscode from 'vscode'
+
+export type PanelStatus = 'disconnected' | 'connecting' | 'connected' | 'error'
+
+export interface PanelState {
+  status: PanelStatus
+  detail: string
+  capabilities?: Record<string, boolean>
+}
+
+export type EntryKind = 'user' | 'info' | 'error' | 'assistant' | 'tool' | 'approval'
+
+export interface Entry {
+  kind: EntryKind
+  text?: string
+  /** approval entries only */
+  requestId?: string
+  callId?: string
+  name?: string
+  args?: string
+  status?: 'running' | 'ok' | 'error'
+  result?: string
+}
+
+export interface WebviewMessage {
+  type: 'prompt' | 'reconnect' | 'doctor' | 'stop' | 'approval'
+  text?: string
+  requestId?: string
+  outcome?: 'allowed-once' | 'rejected' | 'cancelled'
+}
+
+/**
+ * The sidebar panel: an HTML shell plus a bundled webview script.
+ *
+ * Markdown and sanitization live in the webview (they need a DOM); this class
+ * only moves structured entries across the boundary — never HTML.
+ */
+export class AgentPanel implements vscode.WebviewViewProvider {
+  public static readonly viewId = 'stirrup.panel'
+
+  private view: vscode.WebviewView | undefined
+  private messageSubscription: vscode.Disposable | undefined
+  private state: PanelState = { status: 'disconnected', detail: 'not connected' }
+
+  constructor(
+    private readonly extensionUri: vscode.Uri,
+    private readonly onMessage: (message: WebviewMessage) => void,
+  ) {}
+
+  resolveWebviewView(view: vscode.WebviewView): void {
+    // VS Code may resolve the view again after it is hidden and shown; without
+    // this, every re-resolution adds another handler and one click sends
+    // several prompts (observed: one "hello" started two turns).
+    this.messageSubscription?.dispose()
+    this.messageSubscription = undefined
+
+    this.view = view
+    view.webview.options = {
+      enableScripts: true,
+      localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, 'dist')],
+    }
+    view.webview.html = this.renderHtml(view.webview)
+    this.messageSubscription = view.webview.onDidReceiveMessage((message: WebviewMessage) =>
+      this.onMessage(message),
+    )
+    this.setState(this.state)
+  }
+
+  setState(state: PanelState): void {
+    this.state = state
+    this.post({ type: 'state', state })
+  }
+
+  append(kind: EntryKind, text: string): void {
+    this.post({ type: 'entry', entry: { kind, text } })
+  }
+
+  tool(args: {
+    callId: string
+    name: string
+    arguments: string
+    status: 'running' | 'ok' | 'error'
+    result?: string
+  }): void {
+    this.post({
+      type: 'entry',
+      entry: {
+        kind: 'tool',
+        callId: args.callId,
+        name: args.name,
+        args: args.arguments,
+        status: args.status,
+        result: args.result,
+      },
+    })
+  }
+
+  approval(args: { requestId: string; toolName: string; reason?: string }): void {
+    const detail = args.reason ? ` — ${args.reason}` : ''
+    this.post({
+      type: 'entry',
+      entry: {
+        kind: 'approval',
+        requestId: args.requestId,
+        name: args.toolName,
+        text: `Allow ${args.toolName}?${detail}`,
+      },
+    })
+  }
+
+  resolveApproval(requestId: string, outcome: 'allowed-once' | 'rejected' | 'cancelled'): void {
+    this.post({ type: 'approval-resolved', requestId, outcome })
+  }
+
+  resolveTool(callId: string, status: 'ok' | 'error', result?: string): void {
+    this.post({ type: 'tool', callId, status, result })
+  }
+
+  dispose(): void {
+    this.messageSubscription?.dispose()
+    this.messageSubscription = undefined
+    this.view = undefined
+  }
+
+  private post(message: unknown): void {
+    void this.view?.webview.postMessage(message)
+  }
+
+  private renderHtml(webview: vscode.Webview): string {
+    const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, 'dist', 'webview.js'))
+    const csp = [
+      "default-src 'none'",
+      `script-src ${webview.cspSource}`,
+      `style-src ${webview.cspSource} 'unsafe-inline'`,
+      'img-src data:',
+      "font-src 'none'",
+    ].join('; ')
+
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="${csp}" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    margin: 0; padding: 10px;
+    font-family: var(--vscode-font-family);
+    font-size: var(--vscode-font-size);
+    color: var(--vscode-foreground);
+    background: transparent;
+    display: flex; flex-direction: column; height: 100vh; box-sizing: border-box; gap: 8px;
+  }
+  #status { display: flex; align-items: center; gap: 6px; font-size: 11px; opacity: .85; }
+  #dot { width: 8px; height: 8px; border-radius: 50%; background: #888; flex: none; }
+  #dot.connected { background: #3fb950; }
+  #dot.connecting { background: #d29922; }
+  #dot.error { background: #f85149; }
+  #detail { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #log { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 2px; }
+  .row { line-height: 1.5; word-break: break-word; }
+  .row.user { opacity: .8; font-family: var(--vscode-editor-font-family, monospace); font-size: 11px; }
+  .row.info { opacity: .7; font-size: 11px; }
+  .row.error { color: var(--vscode-errorForeground); font-size: 11px; }
+  .row.assistant { margin-top: 2px; }
+  /* Markdown */
+  .markdown > :first-child { margin-top: 0; }
+  .markdown > :last-child { margin-bottom: 0; }
+  .markdown p { margin: 6px 0; }
+  .markdown h1, .markdown h2, .markdown h3 { margin: 10px 0 6px; font-size: 1.05em; }
+  .markdown ul, .markdown ol { margin: 6px 0; padding-left: 18px; }
+  .markdown code {
+    font-family: var(--vscode-editor-font-family, monospace); font-size: .92em;
+    background: var(--vscode-textCodeBlock-background, rgba(127,127,127,.15));
+    padding: 1px 4px; border-radius: 3px;
+  }
+  .markdown pre {
+    background: var(--vscode-textCodeBlock-background, rgba(127,127,127,.15));
+    padding: 8px; border-radius: 4px; overflow-x: auto;
+  }
+  .markdown pre code { background: none; padding: 0; }
+  .markdown a { color: var(--vscode-textLink-foreground); text-decoration: none; }
+  .markdown blockquote {
+    margin: 6px 0; padding-left: 8px; border-left: 3px solid var(--vscode-panel-border); opacity: .85;
+  }
+  .markdown table { border-collapse: collapse; font-size: .95em; }
+  .markdown th, .markdown td { border: 1px solid var(--vscode-panel-border); padding: 3px 6px; }
+  /* Tool cards */
+  .card { border: 1px solid var(--vscode-panel-border); border-radius: 4px; overflow: hidden; }
+  .card > summary {
+    display: flex; align-items: center; gap: 6px; cursor: pointer;
+    padding: 5px 8px; font-size: 11px; list-style: none;
+    background: var(--vscode-editorWidget-background, rgba(127,127,127,.06));
+  }
+  .card > summary::-webkit-details-marker { display: none; }
+  .card-title { font-weight: 600; font-family: var(--vscode-editor-font-family, monospace); }
+  .card-hint {
+    flex: 1; opacity: .65; font-family: var(--vscode-editor-font-family, monospace);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .card-status { flex: none; font-size: 10px; opacity: .9; }
+  .card-status.ok { color: #3fb950; }
+  .card-status.error { color: #f85149; }
+  .card-body { padding: 6px 8px; border-top: 1px solid var(--vscode-panel-border); }
+  .block + .block { margin-top: 6px; }
+  .block-label { font-size: 10px; opacity: .6; margin-bottom: 2px; text-transform: uppercase; letter-spacing: .04em; }
+  .block pre {
+    margin: 0; max-height: 220px; overflow: auto; font-size: 11px; line-height: 1.45;
+    font-family: var(--vscode-editor-font-family, monospace);
+    background: var(--vscode-textCodeBlock-background, rgba(127,127,127,.12));
+    padding: 6px; border-radius: 3px; white-space: pre-wrap;
+  }
+  .approval-card {
+    border: 1px solid var(--vscode-inputValidation-warningBorder, #b89500);
+    border-radius: 4px; padding: 8px; display: flex; flex-direction: column; gap: 6px;
+    background: var(--vscode-inputValidation-warningBackground, rgba(184,149,0,.08));
+  }
+  .approval-text { font-size: 11px; line-height: 1.5; }
+  .approval-actions { display: flex; gap: 6px; }
+  .approval-card.done { opacity: .6; }
+  .approval-card .resolved { font-size: 11px; }
+  #composer textarea {
+    width: 100%; box-sizing: border-box; resize: none; min-height: 56px; padding: 6px;
+    color: var(--vscode-input-foreground);
+    background: var(--vscode-input-background);
+    border: 1px solid var(--vscode-input-border, transparent);
+    border-radius: 4px; font-family: inherit; font-size: inherit;
+  }
+  #actions { display: flex; gap: 6px; }
+  button {
+    color: var(--vscode-button-foreground);
+    background: var(--vscode-button-background);
+    border: none; border-radius: 4px; padding: 5px 10px; cursor: pointer;
+    font-family: inherit; font-size: inherit;
+  }
+  button:hover { background: var(--vscode-button-hoverBackground); }
+  button.secondary { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
+</style>
+</head>
+<body>
+  <div id="status"><span id="dot"></span><span id="detail">not connected</span></div>
+  <div id="log"></div>
+  <div id="composer">
+    <textarea id="input" placeholder="让 DSH Agent 做点什么…（⌘/Ctrl+Enter 发送）"></textarea>
+  </div>
+  <div id="actions">
+    <button id="send">Send</button>
+    <button id="stop" class="secondary">Stop</button>
+    <button id="reconnect" class="secondary">Reconnect</button>
+    <button id="doctor" class="secondary">Doctor</button>
+  </div>
+<script src="${scriptUri}"></script>
+</body>
+</html>`
+  }
+}

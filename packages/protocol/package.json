@@ -1,0 +1,16 @@
+{
+  "name": "@stirrup/protocol",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Stirrup wire protocol v1 — types only, erased at compile time.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p ."
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3"
+  }
+}

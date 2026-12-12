@@ -1,0 +1,233 @@
+// @ts-check
+/**
+ * JSON-RPC 2.0 dispatch for the Stirrup wire protocol.
+ *
+ * Handshake state is **per connection** (`conn.initialized`), owned by transport.js.
+ * Capabilities and the DSH version come from the adapter, never from here.
+ */
+
+import { BRIDGE_VERSION, PROTOCOL_VERSION, SERVER_NAME } from './const.js'
+
+export const ERROR_CODES = {
+  PARSE: -32700,
+  INVALID_REQUEST: -32600,
+  METHOD_NOT_FOUND: -32601,
+  INVALID_PARAMS: -32602,
+  INTERNAL: -32603,
+  STATE: -32000,
+  UNSUPPORTED: -32001,
+}
+
+/** Methods that exist in the contract but are not implemented in this milestone. */
+const NOT_IMPLEMENTED = new Set([
+  'session/list',
+  'session/history',
+  'model/list',
+  'session/selectModel',
+  'review/summary',
+  'review/diff',
+  'review/accept',
+  'review/reject',
+  'checkpoint/restore',
+  'question/respond',
+])
+
+/**
+ * @typedef {object} ConnectionState
+ * @property {boolean} initialized
+ */
+
+/**
+ * @typedef {object} DispatcherDeps
+ * @property {(level: 'info'|'warn'|'error', message: string) => void} log
+ * @property {() => unknown} getContext
+ * @property {ReturnType<typeof import('./context.js').createContextStore>} contextStore
+ * @property {ReturnType<typeof import('./sessions.js').createSessionService>} sessions
+ * @property {ReturnType<typeof import('./approvals.js').createApprovalBroker>} approvals
+ * @property {ReturnType<typeof import('./adapters/index.js').createAdapterRegistry>} adapters
+ */
+
+/**
+ * @param {DispatcherDeps} deps
+ */
+export function createDispatcher({ log, getContext, contextStore, sessions, approvals, adapters }) {
+  /**
+   * @param {string} line
+   * @param {(message: unknown) => void} reply
+   * @param {ConnectionState} conn
+   */
+  function handleLine(line, reply, conn) {
+    /** @type {any} */
+    let message
+    try {
+      message = JSON.parse(line)
+    } catch {
+      reply(errorResponse(null, ERROR_CODES.PARSE, 'Invalid JSON'))
+      return
+    }
+
+    if (message === null || typeof message !== 'object' || Array.isArray(message)) {
+      reply(errorResponse(null, ERROR_CODES.INVALID_REQUEST, 'Expected a JSON object'))
+      return
+    }
+
+    const hasId = Object.prototype.hasOwnProperty.call(message, 'id') && message.id !== null
+    const method = message.method
+
+    if (typeof method !== 'string') {
+      if (hasId) reply(errorResponse(message.id, ERROR_CODES.INVALID_REQUEST, 'Missing method'))
+      return
+    }
+
+    if (!hasId) {
+      handleNotification(method, message.params)
+      return
+    }
+
+    void handleRequest(message.id, method, message.params, reply, conn).catch((error) => {
+      const code = error && typeof error.code === 'string' ? error.code : undefined
+      reply(
+        errorResponse(
+          message.id,
+          code === 'INVALID_PARAMS' ? ERROR_CODES.INVALID_PARAMS : ERROR_CODES.INTERNAL,
+          error instanceof Error ? error.message : String(error),
+          code,
+        ),
+      )
+    })
+  }
+
+  /**
+   * Notifications carry no reply and never require the handshake: the editor
+   * may start streaming context the moment the socket opens.
+   *
+   * @param {string} method
+   * @param {unknown} params
+   */
+  function handleNotification(method, params) {
+    if (method === 'context/update') {
+      const accepted = contextStore.update(params)
+      if (accepted) {
+        const stats = contextStore.stats()
+        log('info', `context/update accepted (${stats.diagnostics} diagnostics, ${stats.updates} total)`)
+      }
+      return
+    }
+    log('info', `notification ignored: ${method}`)
+  }
+
+  /**
+   * @param {any} id
+   * @param {string} method
+   * @param {any} params
+   * @param {(message: unknown) => void} reply
+   * @param {ConnectionState} conn
+   * @returns {Promise<void>}
+   */
+  async function handleRequest(id, method, params, reply, conn) {
+    if (method === 'initialize') {
+      if (!params || typeof params !== 'object' || !params.clientInfo || typeof params.workspace?.rootUri !== 'string') {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'initialize requires clientInfo and workspace.rootUri'))
+        return
+      }
+      conn.initialized = true
+      const clientProtocol = Number(params.protocolVersion)
+      const adapter = adapters.current()
+      reply(
+        resultResponse(id, {
+          serverInfo: { name: SERVER_NAME, version: BRIDGE_VERSION },
+          protocolVersion: PROTOCOL_VERSION,
+          capabilities: adapter.capabilities(),
+          dsh: { version: adapter.version },
+          adapter: adapter.id,
+          warnings:
+            Number.isFinite(clientProtocol) && clientProtocol > PROTOCOL_VERSION
+              ? ['client speaks a newer protocol than this bridge']
+              : [],
+        }),
+      )
+      return
+    }
+
+    if (method === 'ping') {
+      reply(resultResponse(id, { echo: params?.echo, time: Date.now() }))
+      return
+    }
+
+    if (!conn.initialized) {
+      reply(errorResponse(id, ERROR_CODES.STATE, 'initialize must complete before other requests'))
+      return
+    }
+
+    if (method === 'context/snapshot') {
+      reply(resultResponse(id, { context: contextStore.get() }))
+      return
+    }
+
+    if (method === 'session/create') {
+      // A per-prompt context envelope is accepted as an incremental snapshot.
+      if (params?.context) contextStore.update(params.context)
+      reply(resultResponse(id, await sessions.create(params)))
+      return
+    }
+
+    if (method === 'session/resume') {
+      reply(resultResponse(id, await sessions.resume(params)))
+      return
+    }
+
+    if (method === 'session/prompt') {
+      if (params?.context) contextStore.update(params.context)
+      reply(resultResponse(id, await sessions.prompt(params)))
+      return
+    }
+
+    if (method === 'approval/respond') {
+      const requestId = String(params?.requestId ?? '')
+      const outcome = String(params?.outcome ?? '')
+      if (!requestId || !['allowed-once', 'rejected', 'cancelled'].includes(outcome)) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'approval/respond requires requestId and a known outcome'))
+        return
+      }
+      const matched = approvals.respond(requestId, /** @type {any} */ (outcome))
+      reply(resultResponse(id, { matched }))
+      return
+    }
+
+    if (method === 'session/cancel') {
+      reply(resultResponse(id, await sessions.cancel(params)))
+      return
+    }
+
+    if (NOT_IMPLEMENTED.has(method)) {
+      reply(errorResponse(id, ERROR_CODES.METHOD_NOT_FOUND, `${method} is not implemented in this milestone`))
+      return
+    }
+
+    reply(errorResponse(id, ERROR_CODES.METHOD_NOT_FOUND, `Unknown method: ${method}`))
+  }
+
+  return { handleLine }
+}
+
+/**
+ * @param {unknown} id
+ * @param {unknown} result
+ */
+function resultResponse(id, result) {
+  return { jsonrpc: '2.0', id: id ?? null, result }
+}
+
+/**
+ * @param {unknown} id
+ * @param {number} code
+ * @param {string} message
+ * @param {unknown} [data]
+ */
+function errorResponse(id, code, message, data) {
+  return {
+    jsonrpc: '2.0',
+    id: id ?? null,
+    error: data === undefined ? { code, message } : { code, message, data },
+  }
+}

@@ -1,0 +1,4 @@
+- insert:
+    - id: stirrup
+      name: stirrup-bridge
+      config: {}

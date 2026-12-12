@@ -1,0 +1,7 @@
+packages:
+  - packages/*
+
+# pnpm 10 blocks dependency build scripts by default; esbuild needs its postinstall
+# to fetch the platform binary. vsce is run through `npx` so no native deps land here.
+onlyBuiltDependencies:
+  - esbuild

@@ -1,0 +1,13 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "@stirrup/protocol": ["../protocol/src/index.ts"]
+    }
+  },
+  "include": ["index.js", "src/**/*.js"]
+}

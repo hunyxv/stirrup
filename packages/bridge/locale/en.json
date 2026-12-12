@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Stirrup bridge",
+    "description": "Exposes DeepSeek Harness agent sessions, per-turn change snapshots and approvals to the Stirrup VS Code extension over a local Unix socket.",
+    "detail": "docs/DETAIL.md"
+  }
+}

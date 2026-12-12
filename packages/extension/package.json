@@ -1,0 +1,100 @@
+{
+  "name": "stirrup",
+  "displayName": "Stirrup — DSH Agent Panel",
+  "description": "Unofficial. Mount a DeepSeek Harness (DSH) agent in a VS Code sidebar panel, with native diff review.",
+  "version": "0.0.4",
+  "private": true,
+  "publisher": "hunyxv",
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "categories": [
+    "AI",
+    "Chat",
+    "Programming Languages"
+  ],
+  "keywords": [
+    "deepseek",
+    "deepseek-harness",
+    "dsh",
+    "agent",
+    "ai",
+    "chat",
+    "diff"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hunyxv/stirrup.git",
+    "directory": "packages/extension"
+  },
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "stirrup",
+          "title": "Stirrup",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "stirrup": [
+        {
+          "id": "stirrup.panel",
+          "type": "webview",
+          "name": "Agent"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "stirrup.connect",
+        "title": "Stirrup: Connect"
+      },
+      {
+        "command": "stirrup.doctor",
+        "title": "Stirrup: Doctor"
+      },
+      {
+        "command": "stirrup.showLogs",
+        "title": "Stirrup: Show Logs"
+      }
+    ],
+    "configuration": {
+      "title": "Stirrup",
+      "properties": {
+        "stirrup.socketPath": {
+          "type": "string",
+          "default": "",
+          "description": "Override the bridge socket path. Empty uses $DSH_HOME/stirrup/bridge.sock."
+        },
+        "stirrup.autoConnect": {
+          "type": "boolean",
+          "default": true,
+          "description": "Connect to the bridge when VS Code starts."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc -p .",
+    "package": "node esbuild.mjs && npx --yes @vscode/vsce@3 package --no-dependencies --out stirrup.vsix"
+  },
+  "devDependencies": {
+    "@stirrup/protocol": "workspace:*",
+    "@types/node": "^22.10.2",
+    "@types/vscode": "^1.96.0",
+    "esbuild": "^0.24.2",
+    "typescript": "^5.7.3",
+    "marked": "^15.0.6",
+    "dompurify": "^3.2.4",
+    "@types/dompurify": "^3.2.0"
+  }
+}

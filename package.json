@@ -1,0 +1,22 @@
+{
+  "name": "stirrup-monorepo",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Stirrup — mount your DeepSeek Harness agent in VS Code.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "typecheck": "pnpm -r --parallel typecheck",
+    "test": "pnpm -r --if-present test",
+    "build": "pnpm --filter stirrup build",
+    "package": "pnpm --filter stirrup package",
+    "dev": "bash scripts/dev-install.sh"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.3"
+  }
+}

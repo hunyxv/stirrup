@@ -1,0 +1,347 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+import * as vscode from 'vscode'
+
+import { BridgeClient } from './client'
+import { ContextWatcher, collectEditorContext } from './context'
+import { AgentPanel, type WebviewMessage } from './panel'
+
+let client: BridgeClient | undefined
+let panel: AgentPanel | undefined
+let output: vscode.OutputChannel | undefined
+let contextWatcher: ContextWatcher | undefined
+let sessionId: string | undefined
+/** One turn at a time: a second send while running would fork the conversation. */
+let turnRunning = false
+/** callId -> tool name, for cards awaiting their result. */
+const inFlightTools = new Set<string>()
+
+export function activate(context: vscode.ExtensionContext): void {
+  output = vscode.window.createOutputChannel('Stirrup')
+  context.subscriptions.push(output)
+
+  panel = new AgentPanel(context.extensionUri, (message) => {
+    void handleWebviewMessage(message, context)
+  })
+
+  client = new BridgeClient((method, params) => {
+    output?.appendLine(`notification ${method} ${JSON.stringify(params)}`)
+    if (method === 'session/event') renderSessionEvent(params)
+    if (method === 'approval/request') {
+      const approval = params as { requestId?: string; toolName?: string; reason?: string; displayReason?: string }
+      if (approval?.requestId) {
+        panel?.approval({
+          requestId: approval.requestId,
+          toolName: approval.toolName ?? 'tool',
+          reason: approval.reason ?? approval.displayReason,
+        })
+      }
+    }
+    if (method === 'agent/status') {
+      const status = String((params as { status?: string })?.status ?? '')
+      panel?.append('info', `agent ${status}`)
+    }
+  })
+
+  context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider(AgentPanel.viewId, panel, {
+      webviewOptions: { retainContextWhenHidden: true },
+    }),
+    vscode.commands.registerCommand('stirrup.connect', () => connect(context)),
+    vscode.commands.registerCommand('stirrup.showLogs', () => output?.show(true)),
+    vscode.commands.registerCommand('stirrup.doctor', () => doctor(context)),
+  )
+
+  const autoConnect = vscode.workspace.getConfiguration('stirrup').get<boolean>('autoConnect', true)
+  if (autoConnect) void connect(context)
+}
+
+export function deactivate(): void {
+  contextWatcher?.dispose()
+  contextWatcher = undefined
+  sessionId = undefined
+  turnRunning = false
+  inFlightTools.clear()
+  client?.dispose()
+  client = undefined
+}
+
+async function connect(context: vscode.ExtensionContext): Promise<void> {
+  if (!client || !panel) return
+
+  const socketPath = resolveSocketPath()
+  panel.setState({ status: 'connecting', detail: socketPath })
+  contextWatcher?.dispose()
+  contextWatcher = undefined
+  sessionId = undefined
+  turnRunning = false
+  inFlightTools.clear()
+
+  try {
+    if (!fs.existsSync(socketPath)) {
+      throw new Error(
+        `No bridge socket at ${socketPath}. Install packages/bridge into DeepSeek Harness and make sure it is running.`,
+      )
+    }
+
+    const result = await client.connect(
+      socketPath,
+      { name: 'vscode', version: String(context.extension.packageJSON.version ?? '0.0.0') },
+      workspaceRootUri(),
+    )
+
+    output?.appendLine(
+      `connected to bridge ${result.serverInfo.version} (protocol v${result.protocolVersion}) at ${socketPath}`,
+    )
+    panel.setState({
+      status: 'connected',
+      detail: `protocol v${result.protocolVersion} · ${socketPath}`,
+      capabilities: result.capabilities as unknown as Record<string, boolean>,
+    })
+
+    // Editor context flows over the same socket as a notification, so the
+    // bridge can render it into the model's next step (no extra HTTP bridge,
+    // no second token — unlike the competitors' IDE side-channels).
+    if (result.capabilities.editorContext) {
+      contextWatcher = new ContextWatcher(client)
+      contextWatcher.start()
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    output?.appendLine(`connect failed: ${message}`)
+    panel.setState({ status: 'error', detail: message })
+  }
+}
+
+async function handleWebviewMessage(message: WebviewMessage, context: vscode.ExtensionContext): Promise<void> {
+  if (message.type === 'reconnect') {
+    await connect(context)
+    return
+  }
+
+  if (message.type === 'doctor') {
+    await doctor(context)
+    return
+  }
+
+  if (message.type === 'prompt') {
+    const text = message.text?.trim()
+    if (!text) return
+    if (turnRunning) {
+      panel?.append('error', 'A turn is already running — wait for it or press Stop.')
+      return
+    }
+    if (!client?.connected) {
+      panel?.append('error', 'Not connected. Run "Stirrup: Connect" first.')
+      return
+    }
+    turnRunning = true
+    try {
+      const id = await ensureSession(context)
+      await client.request('session/prompt', {
+        sessionId: id,
+        content: [{ type: 'text', text }],
+        context: collectEditorContext(),
+      })
+    } catch (error) {
+      turnRunning = false
+      panel?.append('error', error instanceof Error ? error.message : String(error))
+    }
+    return
+  }
+
+  if (message.type === 'approval') {
+    const requestId = message.requestId ?? ''
+    const outcome = message.outcome ?? 'rejected'
+    if (!requestId) return
+    if (!client?.connected) {
+      panel?.append('error', 'Not connected — the approval will be handed back to Desktop.')
+      return
+    }
+    try {
+      const result = await client.request('approval/respond', { requestId, outcome })
+      panel?.resolveApproval(requestId, outcome)
+      if (!result.matched) {
+        panel?.append('info', 'approval was already settled (expired or answered elsewhere)')
+      }
+    } catch (error) {
+      panel?.append('error', error instanceof Error ? error.message : String(error))
+    }
+    return
+  }
+
+  if (message.type === 'stop') {
+    if (!sessionId || !client?.connected) {
+      panel?.append('error', 'Nothing to stop.')
+      return
+    }
+    try {
+      await client.request('session/cancel', { sessionId })
+      panel?.append('info', 'cancellation requested')
+    } catch (error) {
+      panel?.append('error', error instanceof Error ? error.message : String(error))
+    }
+  }
+}
+
+/**
+ * Creates the DSH session on first use, then reuses it.
+ * The cwd must come from the workspace: the agent edits real files.
+ */
+async function ensureSession(context: vscode.ExtensionContext): Promise<string> {
+  if (sessionId) return sessionId
+  if (!client?.connected) throw new Error('Not connected to the Stirrup bridge.')
+
+  const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
+  if (!root) throw new Error('Open a folder first: the agent needs a working directory.')
+
+  // No model route from this side: the bridge falls back to the host default
+  // (the same route the Desktop GUI uses), which is the only route guaranteed
+  // to be valid on this machine. A real picker arrives with model/list (M2).
+  const result = await client.request('session/create', { cwd: root })
+  sessionId = result.sessionId
+  output?.appendLine(`session created: ${sessionId} (cwd=${root})`)
+  panel?.append('info', `session ${result.sessionId.slice(0, 8)} ready`)
+  return result.sessionId
+}
+
+/**
+ * Renders only the facts a user needs to follow a turn.
+ *
+ * Filtering is deliberate: `assistant/attempt` fires once per retry (pure noise),
+ * `user/message` duplicates the composer echo, and its system-reminder payload
+ * would flood the panel. Failures must be visible — a turn that dies on
+ * `TRANSPORT` has to say so instead of silently ending.
+ */
+function renderSessionEvent(params: unknown): void {
+  const event = params as { type?: string; data?: Record<string, any> } | undefined
+  const type = String(event?.type ?? '')
+  const data = event?.data ?? {}
+  if (!type) return
+
+  if (type === 'turn/start') {
+    turnRunning = true
+    panel?.append('info', '▸ turn started')
+    return
+  }
+
+  if (type === 'llm/retry') {
+    const failure = data.failure ?? {}
+    const attempt = Number(data.retry ?? 0)
+    const max = Number(data.maxRetries ?? 0)
+    const code = failure.code ? ` [${failure.code}]` : ''
+    panel?.append('error', `↻ retry ${attempt}/${max}${code} ${failure.message ?? ''}`.trim())
+    return
+  }
+
+  if (type === 'assistant/message') {
+    const text = extractText(data)
+    if (text) panel?.append('assistant', text)
+    return
+  }
+
+  if (type === 'tool/call') {
+    const callId = String(data.callId ?? '')
+    const name = String(data.name ?? 'tool')
+    if (callId) inFlightTools.add(callId)
+    panel?.tool({ callId, name, arguments: String(data.arguments ?? ''), status: 'running' })
+    return
+  }
+
+  if (type === 'tool/result') {
+    const message = (data.message ?? {}) as { toolCallId?: string; content?: unknown; isError?: boolean }
+    const callId = String(message.toolCallId ?? data.callId ?? '')
+    const failed = Boolean(message.isError) || Boolean(data.error)
+    const text = extractText({ content: message.content }) ?? (data.error?.reason ?? data.error?.code ?? '')
+    inFlightTools.delete(callId)
+    panel?.resolveTool(callId, failed ? 'error' : 'ok', text)
+    return
+  }
+
+  if (type === 'turn/end') {
+    turnRunning = false
+    const reason = data.reason ?? {}
+    if (reason.kind === 'error') {
+      const error = reason.error ?? {}
+      const code = error.code ? ` [${error.code}]` : ''
+      panel?.append('error', `✖ turn failed${code}: ${error.message ?? 'unknown error'}`)
+    } else if (reason.kind === 'completed') {
+      panel?.append('info', '✔ turn completed')
+    } else {
+      panel?.append('info', `turn ended: ${reason.kind ?? 'unknown'}`)
+    }
+    return
+  }
+
+
+
+  // Everything else stays in the "Stirrup" output channel only.
+}
+
+function extractText(data: unknown): string | undefined {
+  if (!data || typeof data !== 'object') return undefined
+  const record = data as { text?: unknown; content?: unknown; message?: { content?: unknown } }
+
+  if (typeof record.text === 'string' && record.text.trim()) return record.text.slice(0, 4000)
+
+  const blocks = record.content ?? record.message?.content
+  if (Array.isArray(blocks)) {
+    const joined = blocks
+      .filter((block) => block && typeof block === 'object')
+      .filter((block) => {
+        // Only visible answer text: reasoning/thinking blocks are not the reply.
+        const kind = (block as { type?: unknown }).type
+        if (kind === undefined) return true
+        return kind === 'text' || kind === 'markdown'
+      })
+      .map((block) =>
+        typeof (block as { text?: unknown }).text === 'string' ? String((block as { text: string }).text) : '',
+      )
+      .join('')
+      .trim()
+    if (joined) return joined.slice(0, 4000)
+  }
+  return undefined
+}
+
+async function doctor(context: vscode.ExtensionContext): Promise<void> {
+  if (!output || !panel) return
+  const socketPath = resolveSocketPath()
+  const discoveryPath = path.join(path.dirname(socketPath), 'bridge.json')
+
+  output.show(true)
+  output.appendLine('--- Stirrup doctor ---')
+  output.appendLine(`extension: ${context.extension.id}@${String(context.extension.packageJSON.version)}`)
+  output.appendLine(`vscode:    ${vscode.version}`)
+  output.appendLine(`socket:    ${socketPath} (exists: ${fs.existsSync(socketPath)})`)
+  output.appendLine(`discovery: ${discoveryPath} (exists: ${fs.existsSync(discoveryPath)})`)
+
+  if (fs.existsSync(discoveryPath)) {
+    try {
+      output.appendLine(`bridge:    ${fs.readFileSync(discoveryPath, 'utf8').trim()}`)
+    } catch (error) {
+      output.appendLine(`bridge:    unreadable (${String(error)})`)
+    }
+  }
+
+  output.appendLine(`connected: ${client?.connected === true}`)
+  output.appendLine(`capabilities: ${JSON.stringify(client?.capabilities ?? null)}`)
+  output.appendLine('----------------------')
+
+  panel.append('info', 'Doctor output written to the "Stirrup" output channel.')
+}
+
+function resolveSocketPath(): string {
+  const configured = vscode.workspace.getConfiguration('stirrup').get<string>('socketPath', '')
+  if (configured) return configured
+
+  const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+  return path.join(home, 'stirrup', 'bridge.sock')
+}
+
+function workspaceRootUri(): string {
+  const folder = vscode.workspace.workspaceFolders?.[0]
+  return folder ? folder.uri.toString() : ''
+}
