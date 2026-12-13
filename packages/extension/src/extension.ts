@@ -4,6 +4,7 @@ import path from 'node:path'
 
 import * as vscode from 'vscode'
 
+import { BASELINE_SCHEME, BaselineProvider, openReviewDiff } from './baseline'
 import { BridgeClient } from './client'
 import { ContextWatcher, collectEditorContext } from './context'
 import { AgentPanel, type WebviewMessage } from './panel'
@@ -13,6 +14,9 @@ let panel: AgentPanel | undefined
 let output: vscode.OutputChannel | undefined
 let contextWatcher: ContextWatcher | undefined
 let sessionId: string | undefined
+let baselineProvider: BaselineProvider | undefined
+/** Turn of the most recent change summary, for ad-hoc diff opens. */
+let latestTurn = 0
 /** One turn at a time: a second send while running would fork the conversation. */
 let turnRunning = false
 /** callId -> tool name, for cards awaiting their result. */
@@ -45,7 +49,10 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   })
 
+  baselineProvider = new BaselineProvider(() => client, (line) => output?.appendLine(line))
+
   context.subscriptions.push(
+    vscode.workspace.registerTextDocumentContentProvider(BASELINE_SCHEME, baselineProvider),
     vscode.window.registerWebviewViewProvider(AgentPanel.viewId, panel, {
       webviewOptions: { retainContextWhenHidden: true },
     }),
@@ -63,7 +70,9 @@ export function deactivate(): void {
   contextWatcher = undefined
   sessionId = undefined
   turnRunning = false
+  latestTurn = 0
   inFlightTools.clear()
+  baselineProvider?.invalidate()
   client?.dispose()
   client = undefined
 }
@@ -77,7 +86,9 @@ async function connect(context: vscode.ExtensionContext): Promise<void> {
   contextWatcher = undefined
   sessionId = undefined
   turnRunning = false
+  latestTurn = 0
   inFlightTools.clear()
+  baselineProvider?.invalidate()
 
   try {
     if (!fs.existsSync(socketPath)) {
@@ -147,6 +158,22 @@ async function handleWebviewMessage(message: WebviewMessage, context: vscode.Ext
       })
     } catch (error) {
       turnRunning = false
+      panel?.append('error', error instanceof Error ? error.message : String(error))
+    }
+    return
+  }
+
+  if (message.type === 'openDiff') {
+    const target = message.path
+    if (!target || !client?.connected || !sessionId) {
+      panel?.append('error', 'Nothing to open: the bridge is disconnected or no session exists yet.')
+      return
+    }
+    const turn = Number(message.turn ?? latestTurn)
+    try {
+      const result = await openReviewDiff(client, { sessionId, turn, path: target })
+      if (!result.opened) panel?.append('info', result.reason ?? 'No comparison available.')
+    } catch (error) {
       panel?.append('error', error instanceof Error ? error.message : String(error))
     }
     return
@@ -262,6 +289,7 @@ function renderSessionEvent(params: unknown): void {
 
   if (type === 'turn/end') {
     turnRunning = false
+    void refreshReview()
     const reason = data.reason ?? {}
     if (reason.kind === 'error') {
       const error = reason.error ?? {}
@@ -304,6 +332,34 @@ function extractText(data: unknown): string | undefined {
     if (joined) return joined.slice(0, 4000)
   }
   return undefined
+}
+
+/**
+ * Asks the bridge what this turn changed and posts a review card.
+ * Runs after every turn; a quiet turn only logs.
+ */
+async function refreshReview(): Promise<void> {
+  if (!client?.connected || !sessionId) return
+  if (client.capabilities?.workspaceChanges !== true) return
+  try {
+    const summary = await client.request('review/summary', { sessionId })
+    latestTurn = summary.turn
+    // New turn ⇒ any cached baseline is stale.
+    baselineProvider?.invalidate()
+    if (summary.total > 0) {
+      panel?.changes({
+        turn: summary.turn,
+        total: summary.total,
+        added: summary.added,
+        deleted: summary.deleted,
+        files: summary.files,
+      })
+    } else {
+      output?.appendLine(`turn ${summary.turn}: no file changes`)
+    }
+  } catch (error) {
+    output?.appendLine(`review/summary failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
 }
 
 async function doctor(context: vscode.ExtensionContext): Promise<void> {

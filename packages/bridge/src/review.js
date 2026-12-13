@@ -187,11 +187,13 @@ export function createReviewService({ ctx, log }) {
 
       const file = raw.files[index]
       const display = String(comparison.display ?? file.display ?? file.path)
+      const absolute = path.isAbsolute(file.path) ? file.path : path.resolve(String(raw.cwd ?? ''), file.path)
 
       if (comparison.kind !== 'text') {
         return {
           path: String(file.path),
           display,
+          absolute,
           kind: /** @type {'binary' | 'oversized'} */ (comparison.kind),
           baseline: null,
           current: null,
@@ -201,7 +203,6 @@ export function createReviewService({ ctx, log }) {
         }
       }
 
-      const absolute = path.isAbsolute(file.path) ? file.path : path.resolve(String(raw.cwd ?? ''), file.path)
       const current = readText(absolute)
       const before = Boolean(comparison.before)
       const after = Boolean(comparison.after)
@@ -211,6 +212,7 @@ export function createReviewService({ ctx, log }) {
         return {
           path: String(file.path),
           display,
+          absolute,
           before,
           after,
           kind: 'text',
@@ -227,6 +229,7 @@ export function createReviewService({ ctx, log }) {
         return {
           path: String(file.path),
           display,
+          absolute,
           before,
           after,
           kind: 'text',
@@ -246,6 +249,7 @@ export function createReviewService({ ctx, log }) {
       return {
         path: String(file.path),
         display,
+        absolute,
         before,
         after,
         kind: 'text',

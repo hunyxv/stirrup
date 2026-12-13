@@ -9,12 +9,30 @@ import { marked } from 'marked'
 
 marked.setOptions({ gfm: true, breaks: true })
 
-type EntryKind = 'user' | 'info' | 'error' | 'assistant' | 'tool' | 'approval'
+type EntryKind = 'user' | 'info' | 'error' | 'assistant' | 'tool' | 'approval' | 'changes'
+
+interface ChangedFile {
+  path: string
+  display: string
+  insertions: number
+  deletions: number
+  binary?: boolean
+  oversized?: boolean
+}
+
+interface ChangesEntry {
+  turn: number
+  total: number
+  added: number
+  deleted: number
+  files: ChangedFile[]
+}
 
 interface Entry {
   kind: EntryKind
   text?: string
   requestId?: string
+  changes?: ChangesEntry
   callId?: string
   name?: string
   args?: string
@@ -108,6 +126,10 @@ function addEntry(entry: Entry): void {
       row.appendChild(buildApprovalCard(entry))
       break
     }
+    case 'changes': {
+      row.appendChild(buildChangesCard(entry.changes))
+      break
+    }
     default: {
       row.textContent = entry.text ?? ''
     }
@@ -115,6 +137,51 @@ function addEntry(entry: Entry): void {
 
   logElement.appendChild(row)
   scrollToEnd()
+}
+
+function buildChangesCard(changes: ChangesEntry | undefined): HTMLElement {
+  const card = document.createElement('details')
+  card.className = 'changes-card'
+  card.open = true
+
+  const summary = document.createElement('summary')
+  const omitted = changes && changes.total > changes.files.length ? ` of ${changes.total}` : ''
+  summary.textContent =
+    `${changes?.files.length ?? 0}${omitted} file(s) changed` +
+    (changes ? `  +${changes.added} −${changes.deleted}` : '')
+  card.appendChild(summary)
+
+  for (const file of changes?.files ?? []) {
+    const row = document.createElement('button')
+    row.className = 'change-row'
+    row.title = `${file.display} — click to open the diff`
+
+    const name = document.createElement('span')
+    name.className = 'change-name'
+    name.textContent = file.display
+
+    const counts = document.createElement('span')
+    counts.className = 'change-counts'
+    if (file.binary || file.oversized) {
+      counts.textContent = file.binary ? 'binary' : 'too large'
+    } else {
+      const plus = document.createElement('span')
+      plus.className = 'change-plus'
+      plus.textContent = `+${file.insertions}`
+      const minus = document.createElement('span')
+      minus.className = 'change-minus'
+      minus.textContent = ` −${file.deletions}`
+      counts.append(plus, minus)
+    }
+
+    row.append(name, counts)
+    row.addEventListener('click', () => {
+      api.postMessage({ type: 'openDiff', path: file.path, turn: changes?.turn })
+    })
+    card.appendChild(row)
+  }
+
+  return card
 }
 
 function buildApprovalCard(entry: Entry): HTMLElement {

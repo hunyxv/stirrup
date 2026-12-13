@@ -1,5 +1,7 @@
 import * as vscode from 'vscode'
 
+import type { ChangedFile } from '@stirrup/protocol'
+
 export type PanelStatus = 'disconnected' | 'connecting' | 'connected' | 'error'
 
 export interface PanelState {
@@ -8,13 +10,23 @@ export interface PanelState {
   capabilities?: Record<string, boolean>
 }
 
-export type EntryKind = 'user' | 'info' | 'error' | 'assistant' | 'tool' | 'approval'
+export type EntryKind = 'user' | 'info' | 'error' | 'assistant' | 'tool' | 'approval' | 'changes'
+
+export interface ChangesEntry {
+  turn: number
+  total: number
+  added: number
+  deleted: number
+  files: ChangedFile[]
+}
 
 export interface Entry {
   kind: EntryKind
   text?: string
   /** approval entries only */
   requestId?: string
+  /** changes entries only */
+  changes?: ChangesEntry
   callId?: string
   name?: string
   args?: string
@@ -23,10 +35,13 @@ export interface Entry {
 }
 
 export interface WebviewMessage {
-  type: 'prompt' | 'reconnect' | 'doctor' | 'stop' | 'approval'
+  type: 'prompt' | 'reconnect' | 'doctor' | 'stop' | 'approval' | 'openDiff'
   text?: string
   requestId?: string
   outcome?: 'allowed-once' | 'rejected' | 'cancelled'
+  /** openDiff only */
+  path?: string
+  turn?: number
 }
 
 /**
@@ -106,6 +121,10 @@ export class AgentPanel implements vscode.WebviewViewProvider {
         text: `Allow ${args.toolName}?${detail}`,
       },
     })
+  }
+
+  changes(changes: ChangesEntry): void {
+    this.post({ type: 'entry', entry: { kind: 'changes', changes } })
   }
 
   resolveApproval(requestId: string, outcome: 'allowed-once' | 'rejected' | 'cancelled'): void {
@@ -220,6 +239,25 @@ export class AgentPanel implements vscode.WebviewViewProvider {
   .approval-actions { display: flex; gap: 6px; }
   .approval-card.done { opacity: .6; }
   .approval-card .resolved { font-size: 11px; }
+  .changes-card {
+    border: 1px solid var(--vscode-panel-border); border-radius: 4px; overflow: hidden;
+  }
+  .changes-card > summary {
+    padding: 5px 8px; font-size: 11px; cursor: pointer; list-style: none;
+    background: var(--vscode-editorWidget-background, rgba(127,127,127,.06));
+  }
+  .changes-card > summary::-webkit-details-marker { display: none; }
+  .change-row {
+    display: flex; gap: 8px; align-items: center; width: 100%;
+    padding: 4px 8px; border: none; border-top: 1px solid var(--vscode-panel-border);
+    background: transparent; color: inherit; cursor: pointer; text-align: left;
+    font-family: var(--vscode-editor-font-family, monospace); font-size: 11px;
+  }
+  .change-row:hover { background: var(--vscode-list-hoverBackground, rgba(127,127,127,.12)); }
+  .change-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .change-counts { flex: none; opacity: .75; }
+  .change-plus { color: #3fb950; }
+  .change-minus { color: #f85149; }
   #composer textarea {
     width: 100%; box-sizing: border-box; resize: none; min-height: 56px; padding: 6px;
     color: var(--vscode-input-foreground);

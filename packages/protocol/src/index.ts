@@ -213,6 +213,8 @@ export interface Hunk {
 export interface FileDiff {
   path: string
   display: string
+  /** Host-absolute path of the reviewed file (the editor opens this one). */
+  absolute: string
   /** The file existed at turn start / at turn end. Present for text comparisons only. */
   before?: boolean
   after?: boolean
@@ -236,7 +238,8 @@ export interface FileDiff {
 
 export interface ReviewFileParams {
   sessionId: string
-  turn: number
+  /** Omit to review the most recent turn that recorded changes. */
+  turn?: number
   path: string
 }
 
@@ -359,7 +362,7 @@ export interface ClientRequests {
   }
   'model/list': { params: Record<string, never>; result: { models: ModelInfo[] } }
   'session/selectModel': { params: SessionRefParams & { model: ModelSelection }; result: Record<string, never> }
-  'review/summary': { params: SessionRefParams & { turn: number }; result: ReviewSummary }
+  'review/summary': { params: SessionRefParams & { turn?: number }; result: ReviewSummary }
   'review/diff': { params: ReviewFileParams; result: FileDiff }
   'review/accept': { params: ReviewResolveParams; result: Record<string, never> }
   'review/reject': { params: ReviewResolveParams; result: Record<string, never> }
