@@ -103,6 +103,9 @@ export function apply(ctx, config = {}) {
       paths,
       dispatch: dispatcher.handleLine,
       log: options.log,
+      // Keep the diagnostic file honest about how many editors are attached.
+      onClients: (count) =>
+        writeState({ approvals: approvals.stats, sessions: sessions.listOwned(), clients: count }),
     })
 
     hub.broadcast = server.broadcast

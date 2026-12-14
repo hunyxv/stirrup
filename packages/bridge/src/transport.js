@@ -56,6 +56,7 @@ export function resolvePaths(options) {
  * @property {Paths} paths
  * @property {(line: string, reply: (message: unknown) => void, conn: { initialized: boolean }) => void} dispatch
  * @property {(level: 'info'|'warn'|'error', message: string) => void} log
+ * @property {(count: number) => void} [onClients] Called whenever the attached-client count changes.
  */
 
 /**
@@ -111,6 +112,7 @@ export function startServer(options) {
 
     const instance = net.createServer((socket) => {
       sockets.add(socket)
+      options.onClients?.(sockets.size)
       socket.setEncoding('utf8')
 
       /** @type {{ initialized: boolean }} */
@@ -143,7 +145,7 @@ export function startServer(options) {
       lastSeen.set(socket, Date.now())
       socket.on('error', (error) => log('warn', `socket error: ${String(error)}`))
       socket.on('close', () => {
-        sockets.delete(socket)
+        if (sockets.delete(socket)) options.onClients?.(sockets.size)
       })
     })
 
