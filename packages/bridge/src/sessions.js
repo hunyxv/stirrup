@@ -210,7 +210,12 @@ export function createSessionService({
       }
 
       const messageId = crypto.randomUUID()
+      // A UserMessage needs its identity and role: `followup` takes the finished
+      // message (the SDK helper would normally set both), and `session-data`
+      // refuses to fork a prefix containing an anonymous user message.
       handle.agent.followup({
+        id: messageId,
+        role: 'user',
         content,
         source: { kind: 'user' },
       })

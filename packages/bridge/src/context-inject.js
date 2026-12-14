@@ -12,6 +12,7 @@
  *     with the Desktop GUI, and its sessions must not receive our editor context.
  */
 
+import crypto from 'node:crypto'
 import { contextFingerprint, renderEditorContext } from './context.js'
 
 /**
@@ -58,6 +59,10 @@ export function installContextInjection({ ctx, contextStore, isOwned, log, enabl
       lastFingerprint = fingerprint
 
       const message = {
+        // Every user message needs an identity: `session-data` refuses to fork a
+        // prefix that contains an anonymous one ("lacks an identified message").
+        id: crypto.randomUUID(),
+        role: 'user',
         content: [{ type: 'text', text }],
         source: {
           kind: 'stirrup-editor-context',
