@@ -112,6 +112,15 @@ export function apply(ctx, config = {}) {
     hub.clientCount = server.clientCount
     sessions.start()
 
+    // Publish the running instance immediately: a stale file is worse than none,
+    // and `startedAt` proves which build is actually loaded.
+    writeState({
+      startedAt: new Date().toISOString(),
+      approvals: approvals.stats,
+      sessions: sessions.listOwned(),
+      clients: server.clientCount(),
+    })
+
     const stopInjection = installContextInjection({
       ctx,
       contextStore,
