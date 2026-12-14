@@ -19,6 +19,11 @@ let baselineProvider: BaselineProvider | undefined
 let latestTurn = 0
 /** path -> content hash the user was shown, used as the reject guard. */
 const reviewHashes = new Map<string, string>()
+/**
+ * path -> the baseline text we displayed. Kept so rejecting stays possible
+ * after the file diverges, where hunks alone can no longer reconstruct it.
+ */
+const reviewBaselines = new Map<string, string>()
 /** One turn at a time: a second send while running would fork the conversation. */
 let turnRunning = false
 /** callId -> tool name, for cards awaiting their result. */
@@ -74,6 +79,7 @@ export function deactivate(): void {
   turnRunning = false
   latestTurn = 0
   reviewHashes.clear()
+  reviewBaselines.clear()
   inFlightTools.clear()
   baselineProvider?.invalidate()
   client?.dispose()
@@ -91,6 +97,7 @@ async function connect(context: vscode.ExtensionContext): Promise<void> {
   turnRunning = false
   latestTurn = 0
   reviewHashes.clear()
+  reviewBaselines.clear()
   inFlightTools.clear()
   baselineProvider?.invalidate()
 
@@ -178,9 +185,9 @@ async function handleWebviewMessage(message: WebviewMessage, context: vscode.Ext
       const result = await openReviewDiff(client, { sessionId, turn, path: target })
       if (!result.opened) {
         panel?.append('info', result.reason ?? 'No comparison available.')
-      } else if (result.currentHash) {
-        // Remember what the user actually saw; rejecting later must match it.
-        reviewHashes.set(target, result.currentHash)
+      } else {
+        if (result.currentHash) reviewHashes.set(target, result.currentHash)
+        if (typeof result.baseline === 'string') reviewBaselines.set(target, result.baseline)
       }
     } catch (error) {
       panel?.append('error', error instanceof Error ? error.message : String(error))
@@ -210,13 +217,36 @@ async function handleWebviewMessage(message: WebviewMessage, context: vscode.Ext
         const fresh = await client.request('review/diff', { sessionId, turn, path: target })
         hash = fresh.currentHash
       }
-      const result = await client.request('review/reject', {
-        sessionId,
-        turn,
-        paths: [target],
-        expected: { [target]: hash },
-      })
-      const outcome = result.results[0]
+      let outcome = (
+        await client.request('review/reject', {
+          sessionId,
+          turn,
+          paths: [target],
+          expected: { [target]: hash },
+        })
+      ).results[0]
+
+      // The file drifted after the comparison. Offer an explicit force, using
+      // the baseline this editor already showed (the bridge cannot rebuild it).
+      const cached = reviewBaselines.get(target)
+      if (outcome && !outcome.restored && cached !== undefined && /changed after this comparison/.test(outcome.reason ?? '')) {
+        const choice = await vscode.window.showWarningMessage(
+          `${target} changed after this comparison. Revert it to the turn-start content anyway? Your manual edits will be lost.`,
+          'Revert anyway',
+        )
+        if (choice === 'Revert anyway') {
+          outcome = (
+            await client.request('review/reject', {
+              sessionId,
+              turn,
+              paths: [target],
+              content: { [target]: cached },
+            })
+          ).results[0]
+          if (outcome?.restored) reviewHashes.delete(target)
+        }
+      }
+
       panel?.resolveChange({
         path: target,
         action,
@@ -225,6 +255,7 @@ async function handleWebviewMessage(message: WebviewMessage, context: vscode.Ext
       })
       if (outcome?.restored) {
         reviewHashes.delete(target)
+        reviewBaselines.delete(target)
         baselineProvider?.invalidate()
       }
     } catch (error) {

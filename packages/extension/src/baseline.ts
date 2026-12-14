@@ -98,7 +98,7 @@ function parseTarget(uri: vscode.Uri): BaselineTarget {
 export async function openReviewDiff(
   client: BridgeClient,
   target: BaselineTarget,
-): Promise<{ opened: boolean; reason?: string; currentHash?: string }> {
+): Promise<{ opened: boolean; reason?: string; currentHash?: string; baseline?: string }> {
   const diff: FileDiff = await client.request('review/diff', target)
 
   if (diff.kind !== 'text') {
@@ -135,5 +135,5 @@ export async function openReviewDiff(
     preview: false,
     preserveFocus: false,
   })
-  return { opened: true, currentHash: diff.currentHash }
+  return { opened: true, currentHash: diff.currentHash, baseline: diff.baseline }
 }

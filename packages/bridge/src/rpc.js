@@ -218,7 +218,13 @@ export function createDispatcher({ log, getContext, contextStore, sessions, appr
       reply(
         resultResponse(
           id,
-          await review.reject({ sessionId, turn: params?.turn, paths, expected: params?.expected }),
+          await review.reject({
+            sessionId,
+            turn: params?.turn,
+            paths,
+            expected: params?.expected,
+            content: params?.content,
+          }),
         ),
       )
       return

@@ -427,3 +427,58 @@ test('a matching guard but stale hunks reports an unverifiable baseline, not a g
     bridge.dispose()
   }
 })
+
+test('explicit content restores a file whose hunks no longer match', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stirrup-review-'))
+  const file = path.join(cwd, 'note.txt')
+  // Diverged from the recorded turn-end content, so reconstruction is impossible.
+  fs.writeFileSync(file, 'hand edited by the user\n')
+  const host = createFakeHost({ cwd, recorder: makeRecorder({ cwd, hunks: HUNKS }) })
+  const bridge = await startBridge(host)
+  const client = new Client(bridge.socketPath)
+  try {
+    await client.handshake()
+    const created = await client.request(2, 'session/create', { cwd, model: { provider: 'p', model: 'm' } })
+    const sessionId = created.result.sessionId
+    await host.emit('session/event', { id: sessionId }, { seq: 9, type: 'workspace/changes', data: { turn: 1 } })
+
+    const rejected = await client.request(3, 'review/reject', {
+      sessionId,
+      turn: 1,
+      paths: ['note.txt'],
+      // The editor replays the baseline it displayed; no hunk maths involved.
+      content: { 'note.txt': BEFORE },
+    })
+    assert.equal(rejected.result.results[0].restored, true)
+    assert.equal(fs.readFileSync(file, 'utf8'), BEFORE)
+  } finally {
+    client.close()
+    bridge.dispose()
+  }
+})
+
+test('explicit content still cannot write outside the turn\'s changed files', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stirrup-review-'))
+  fs.writeFileSync(path.join(cwd, 'note.txt'), AFTER)
+  const host = createFakeHost({ cwd, recorder: makeRecorder({ cwd, hunks: HUNKS }) })
+  const bridge = await startBridge(host)
+  const client = new Client(bridge.socketPath)
+  try {
+    await client.handshake()
+    const created = await client.request(2, 'session/create', { cwd, model: { provider: 'p', model: 'm' } })
+    const sessionId = created.result.sessionId
+    await host.emit('session/event', { id: sessionId }, { seq: 9, type: 'workspace/changes', data: { turn: 1 } })
+
+    const rejected = await client.request(3, 'review/reject', {
+      sessionId,
+      turn: 1,
+      paths: ['/etc/hosts'],
+      content: { '/etc/hosts': 'pwned' },
+    })
+    assert.equal(rejected.result.results[0].restored, false)
+    assert.match(rejected.result.results[0].reason, /No changed file matches/)
+  } finally {
+    client.close()
+    bridge.dispose()
+  }
+})

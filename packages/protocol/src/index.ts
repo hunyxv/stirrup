@@ -255,9 +255,17 @@ export interface ReviewResolveParams {
   paths: string[]
 }
 
-/** One guard per restored path: the hash the user was looking at. */
+/**
+ * One guard per restored path: the hash the user was looking at.
+ *
+ * `content` carries text the client already holds (the baseline it displayed).
+ * It exists because a file edited after the comparison can no longer be
+ * reconstructed from hunks — without this, "reject" would be impossible for
+ * exactly the case where the user most wants to undo everything.
+ */
 export interface ReviewRejectParams extends ReviewResolveParams {
   expected?: Record<string, string>
+  content?: Record<string, string>
 }
 
 export interface ReviewRejectResult {

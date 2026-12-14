@@ -174,15 +174,26 @@ export function createReviewService({ ctx, log }) {
    * a file edited after the comparison refuses the restore instead of silently
    * discarding the user's work.
    *
-   * @param {{ sessionId: string, turn?: number, paths: string[], expected?: Record<string, string> }} params
+   * @param {{ sessionId: string, turn?: number, paths: string[], expected?: Record<string, string>, content?: Record<string, string> }} params
    */
-  async function reject({ sessionId, turn, paths, expected }) {
+  async function reject({ sessionId, turn, paths, expected, content }) {
     /** @type {Array<{ path: string, restored: boolean, reason?: string }>} */
     const results = []
 
     for (const target of paths ?? []) {
       try {
         const resolved = resolveFile(sessionId, turn, target)
+        const supplied = content?.[target] ?? content?.[resolved.file.path] ?? content?.[resolved.file.display]
+
+        // The client already holds the baseline it displayed (the only thing
+        // that survives once the file diverged from its hunks). Writing it is
+        // an explicit, user-confirmed force — no hunk reconstruction involved.
+        if (supplied !== undefined) {
+          fs.writeFileSync(resolved.absolute, supplied, 'utf8')
+          results.push({ path: target, restored: true })
+          continue
+        }
+
         const onDisk = readText(resolved.absolute)
         const guard = expected?.[target] ?? expected?.[resolved.file.path] ?? expected?.[resolved.file.display]
 
