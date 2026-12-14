@@ -396,3 +396,34 @@ test('review/accept is a no-op that reports success', async () => {
     bridge.dispose()
   }
 })
+
+test('a matching guard but stale hunks reports an unverifiable baseline, not a guard failure', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stirrup-review-'))
+  const file = path.join(cwd, 'note.txt')
+  // The user edited the file after the comparison, and the client (wrongly or
+  // after recomputing) sends the *current* hash, so the guard passes.
+  const edited = 'alpha\nsomething else\ngamma\ndelta\nepsilon\n'
+  fs.writeFileSync(file, edited)
+  const host = createFakeHost({ cwd, recorder: makeRecorder({ cwd, hunks: HUNKS }) })
+  const bridge = await startBridge(host)
+  const client = new Client(bridge.socketPath)
+  try {
+    await client.handshake()
+    const created = await client.request(2, 'session/create', { cwd, model: { provider: 'p', model: 'm' } })
+    const sessionId = created.result.sessionId
+    await host.emit('session/event', { id: sessionId }, { seq: 9, type: 'workspace/changes', data: { turn: 1 } })
+
+    const rejected = await client.request(3, 'review/reject', {
+      sessionId,
+      turn: 1,
+      paths: ['note.txt'],
+      expected: { 'note.txt': sha256(edited) },
+    })
+    assert.equal(rejected.result.results[0].restored, false)
+    assert.match(rejected.result.results[0].reason, /could not be verified/)
+    assert.equal(fs.readFileSync(file, 'utf8'), edited, 'nothing is written')
+  } finally {
+    client.close()
+    bridge.dispose()
+  }
+})

@@ -66,6 +66,20 @@ function uriForQuery(query: string): vscode.Uri {
   return vscode.Uri.from({ scheme: BASELINE_SCHEME, path: '/baseline', query })
 }
 
+/** The already-open comparison for this target, if any. */
+function findOpenDiff(target: BaselineTarget): vscode.Tab | undefined {
+  const wanted = JSON.stringify(target)
+  for (const group of vscode.window.tabGroups.all) {
+    for (const tab of group.tabs) {
+      const input = tab.input
+      if (input instanceof vscode.TabInputTextDiff && input.original.scheme === BASELINE_SCHEME) {
+        if (input.original.query === wanted) return tab
+      }
+    }
+  }
+  return undefined
+}
+
 function parseTarget(uri: vscode.Uri): BaselineTarget {
   const parsed = JSON.parse(uri.query) as Partial<BaselineTarget>
   if (!parsed.sessionId || typeof parsed.turn !== 'number' || !parsed.path) {
@@ -106,6 +120,20 @@ export async function openReviewDiff(
       baselineUri(target)
 
   const title = `${diff.display} (turn ${target.turn}${diff.coarse ? ', whole file' : ''}${diff.exact ? '' : ', unverified'})`
-  await vscode.commands.executeCommand('vscode.diff', baselineUri(target), right, title)
+
+  // Deterministic presentation: a preview tab would let VS Code reuse different
+  // editor groups between clicks, which flips the rendering between inline and
+  // side-by-side. Close any previous comparison of this target first, then open
+  // a permanent tab in the active group.
+  const existing = findOpenDiff(target)
+  if (existing) {
+    await vscode.window.tabGroups.close(existing, true)
+  }
+
+  await vscode.commands.executeCommand('vscode.diff', baselineUri(target), right, title, {
+    viewColumn: vscode.ViewColumn.Active,
+    preview: false,
+    preserveFocus: false,
+  })
   return { opened: true, currentHash: diff.currentHash }
 }

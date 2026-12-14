@@ -145,6 +145,29 @@ export function createReviewService({ ctx, log }) {
   }
 
   /**
+   * Resolve one changed file to its record and absolute path.
+   *
+   * @param {string} sessionId
+   * @param {number | undefined} turn
+   * @param {string} target
+   */
+  function resolveFile(sessionId, turn, target) {
+    const recorder = requireRecorder()
+    const seq = resolveSeq(sessionId, turn)
+    const raw = recorder.summary(sessionId, seq)
+    if (!raw) throw Object.assign(new Error('The change summary is no longer held by the Host'), { code: 'GONE' })
+
+    const index = (raw.files ?? []).findIndex(
+      (/** @type {any} */ file) => file.path === target || file.display === target,
+    )
+    if (index < 0) throw Object.assign(new Error(`No changed file matches ${target}`), { code: 'UNKNOWN_FILE' })
+
+    const file = raw.files[index]
+    const absolute = path.isAbsolute(file.path) ? file.path : path.resolve(String(raw.cwd ?? ''), file.path)
+    return { recorder, seq, raw, file, index, absolute }
+  }
+
+  /**
    * Restore the turn-start text of the listed files.
    *
    * Each write is guarded: the caller echoes the `currentHash` it was shown, so
@@ -159,13 +182,25 @@ export function createReviewService({ ctx, log }) {
 
     for (const target of paths ?? []) {
       try {
+        const resolved = resolveFile(sessionId, turn, target)
+        const onDisk = readText(resolved.absolute)
+        const guard = expected?.[target] ?? expected?.[resolved.file.path] ?? expected?.[resolved.file.display]
+
+        // The guard runs BEFORE any reconstruction: a file edited after the
+        // comparison must report that fact, not a confusing follow-on error
+        // from hunks that no longer line up with the new content.
+        if (guard !== undefined && guard !== contentHash(onDisk)) {
+          results.push({
+            path: target,
+            restored: false,
+            reason: 'the file changed after this comparison was taken; refusing to overwrite it',
+          })
+          continue
+        }
+
         const diff = await service.diff({ sessionId, turn, path: target })
         if (diff.kind !== 'text') {
           results.push({ path: target, restored: false, reason: `no line comparison (${diff.kind})` })
-          continue
-        }
-        if (diff.baseline === null) {
-          results.push({ path: target, restored: false, reason: 'turn-start text is unavailable' })
           continue
         }
         if (diff.before === false) {
@@ -178,13 +213,11 @@ export function createReviewService({ ctx, log }) {
           results.push({ path: target, restored: false, reason: 'the file no longer exists on disk' })
           continue
         }
-
-        const guard = expected?.[target] ?? expected?.[diff.path] ?? expected?.[diff.display]
-        if (guard !== undefined && guard !== diff.currentHash) {
+        if (diff.baseline === null) {
           results.push({
             path: target,
             restored: false,
-            reason: 'the file changed after this comparison was taken; refusing to overwrite it',
+            reason: 'the turn-start text could not be verified against the file on disk',
           })
           continue
         }

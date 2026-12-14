@@ -2,7 +2,7 @@
   "name": "stirrup",
   "displayName": "Stirrup — DSH Agent Panel",
   "description": "Unofficial. Mount a DeepSeek Harness (DSH) agent in a VS Code sidebar panel, with native diff review.",
-  "version": "0.0.6",
+  "version": "0.0.7",
   "private": true,
   "publisher": "hunyxv",
   "license": "Apache-2.0",
