@@ -665,3 +665,45 @@ test('after a revert, an outside edit is still detected', async () => {
     assert.equal(drifted.result.exact, false)
   })
 })
+
+test('turn end captures a restorable snapshot of the changed file', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stirrup-review-'))
+  const file = path.join(cwd, 'note.txt')
+  fs.writeFileSync(file, AFTER)
+  const host = createFakeHost({ cwd, recorder: makeRecorder({ cwd, hunks: HUNKS }) })
+  const bridge = await startBridge(host)
+  const client = new Client(bridge.socketPath)
+  try {
+    await client.handshake()
+    const created = await client.request(2, 'session/create', { cwd, model: { provider: 'p', model: 'm' } })
+    const sessionId = created.result.sessionId
+    await host.emit('session/event', { id: sessionId }, { seq: 9, type: 'workspace/changes', data: { turn: 1 } })
+    await host.emit('session/event', { id: sessionId }, { seq: 10, type: 'turn/end', data: { turn: 1 } })
+
+    // Capture runs after the event is forwarded.
+    const manifestPath = path.join(path.dirname(bridge.socketPath), 'sessions', sessionId, 'turns', '1', 'manifest.json')
+    let manifest
+    for (let attempt = 0; attempt < 50 && !manifest; attempt += 1) {
+      await wait(20)
+      try {
+        manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+      } catch {
+        manifest = undefined
+      }
+    }
+    assert.ok(manifest, 'the turn snapshot manifest was written')
+    assert.equal(manifest.files.length, 1)
+
+    const entry = manifest.files[0]
+    assert.equal(entry.path, 'note.txt')
+    assert.equal(entry.before, true)
+    assert.equal(entry.after, true)
+    const before = fs.readFileSync(path.join(path.dirname(manifestPath), entry.beforeFile), 'utf8')
+    const after = fs.readFileSync(path.join(path.dirname(manifestPath), entry.afterFile), 'utf8')
+    assert.equal(before, BEFORE, 'turn-start content is recoverable later')
+    assert.equal(after, AFTER)
+  } finally {
+    client.close()
+    bridge.dispose()
+  }
+})

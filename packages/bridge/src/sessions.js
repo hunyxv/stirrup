@@ -38,6 +38,7 @@ import crypto from 'node:crypto'
  * @property {ReturnType<typeof import('./history.js').createHistoryStore>} [history]
  * @property {string | null} [agentPreset]
  * @property {(sessionId: string, seq: number, data: unknown) => void} [onWorkspaceChanges]
+ * @property {(sessionId: string, turn: number, seq: number) => void} [onTurnEnd]
  */
 
 /**
@@ -53,6 +54,7 @@ export function createSessionService({
   history,
   agentPreset = 'standard',
   onWorkspaceChanges,
+  onTurnEnd,
 }) {
   /** @type {Map<string, any>} sessionId -> AgentHandle */
   const owned = new Map()
@@ -108,6 +110,13 @@ export function createSessionService({
               onWorkspaceChanges?.(sessionId, seq, event?.data)
             } catch (error) {
               log('warn', `could not record workspace changes: ${String(error)}`)
+            }
+          }
+          if (event?.type === 'turn/end') {
+            try {
+              onTurnEnd?.(sessionId, Number(/** @type {any} */ (event.data)?.turn ?? 0), seq)
+            } catch (error) {
+              log('warn', `could not snapshot turn: ${String(error)}`)
             }
           }
           broadcast({

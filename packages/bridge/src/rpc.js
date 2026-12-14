@@ -40,6 +40,7 @@ const NOT_IMPLEMENTED = new Set([
  * @property {ReturnType<typeof import('./review.js').createReviewService>} review
  * @property {ReturnType<typeof import('./questions.js').createQuestionBroker>} questions
  * @property {ReturnType<typeof import('./history.js').createHistoryStore>} history
+ * @property {ReturnType<typeof import('./snapshots.js').createSnapshotStore>} snapshots
  * @property {ReturnType<typeof import('./adapters/index.js').createAdapterRegistry>} adapters
  */
 
@@ -55,6 +56,7 @@ export function createDispatcher({
   review,
   questions,
   history,
+  snapshots,
   adapters,
 }) {
   /**

@@ -1,6 +1,6 @@
 {
   "name": "stirrup-bridge",
-  "version": "0.0.8",
+  "version": "0.0.9",
   "private": true,
   "type": "module",
   "description": "Stirrup bridge — exposes DeepSeek Harness agent capability to the Stirrup VS Code extension over a local Unix socket.",

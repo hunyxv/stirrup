@@ -16,6 +16,7 @@ import { installContextInjection } from './src/context-inject.js'
 import { createDispatcher } from './src/rpc.js'
 import { createHistoryStore } from './src/history.js'
 import { createQuestionBroker } from './src/questions.js'
+import { createSnapshotStore } from './src/snapshots.js'
 import { createReviewService } from './src/review.js'
 import { createSessionService } from './src/sessions.js'
 import fs from 'node:fs'
@@ -71,6 +72,7 @@ export function apply(ctx, config = {}) {
 
     const paths = resolvePaths(options)
     const history = createHistoryStore({ dir: paths.dir, log: options.log })
+    const snapshots = createSnapshotStore({ dir: paths.dir, log: options.log, review })
     /** @param {Record<string, unknown>} state */
     const writeState = (state) => {
       try {
@@ -104,6 +106,14 @@ export function apply(ctx, config = {}) {
       history,
       agentPreset: options.agentPreset,
       onWorkspaceChanges: (sessionId, seq, data) => review.remember(sessionId, seq, data),
+      // Snapshot the turn's files while the recorder still has the comparison.
+      onTurnEnd: (sessionId, turn, seq) => {
+        if (turn > 0) {
+          void snapshots
+            .capture(sessionId, turn, seq)
+            .catch((error) => options.log('warn', `snapshot failed: ${String(error)}`))
+        }
+      },
     })
 
     const dispatcher = createDispatcher({
@@ -115,6 +125,7 @@ export function apply(ctx, config = {}) {
       review,
       questions,
       history,
+      snapshots,
       adapters,
     })
 
