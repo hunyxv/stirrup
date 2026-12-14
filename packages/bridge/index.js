@@ -53,7 +53,11 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => {
     const contextStore = createContextStore({ log: options.log })
-    const review = createReviewService({ ctx, log: options.log })
+    const review = createReviewService({
+      ctx,
+      log: options.log,
+      broadcast: (message) => hub.broadcast(message),
+    })
     const adapters = createAdapterRegistry({
       log: options.log,
       // A probe, not a snapshot: 0.3.0 provides this service after we apply.

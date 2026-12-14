@@ -105,8 +105,9 @@ export function applyReverts(turnEndText, hunks, reverted) {
  * @param {object} deps
  * @param {any} deps.ctx
  * @param {(level: 'info'|'warn'|'error', message: string) => void} deps.log
+ * @param {(message: unknown) => void} [deps.broadcast] Notifies every surface that a decision changed.
  */
-export function createReviewService({ ctx, log }) {
+export function createReviewService({ ctx, log, broadcast }) {
   /** @type {Map<string, Map<number, number>>} sessionId -> turn -> event seq */
   const turns = new Map()
   /**
@@ -114,7 +115,7 @@ export function createReviewService({ ctx, log }) {
    * text is the reference `applyReverts` rebuilds from, and `lastHash` is the
    * write guard against edits made while reviewing.
    *
-   * @type {Map<string, { turnEndText: string, hunks: any[], reverted: Set<number>, lastHash: string }>}
+   * @type {Map<string, { turnEndText: string, baselineText: string, hunks: any[], decisions: Map<number, 'kept'|'reverted'>, lastHash: string }>}
    */
   const working = new Map()
 
@@ -282,62 +283,204 @@ export function createReviewService({ ctx, log }) {
   }
 
   /**
-   * Revert exactly one hunk, leaving the file's other changes untouched.
+   * Capture a file's working state the first time it is touched.
+   *
+   * This is the only moment the whole-file picture can be derived from hunks:
+   * once a block is reverted the file diverges from its turn-end text and
+   * diff-based reconstruction stops applying.
+   *
+   * @param {string} sessionId
+   * @param {number | undefined} turn
+   * @param {string} target
+   */
+  async function seed(sessionId, turn, target) {
+    const resolved = resolveFile(sessionId, turn, target)
+    const key = `${sessionId}::${turn ?? 'latest'}::${resolved.file.path}`
+    const existing = working.get(key)
+    if (existing) return { state: existing, resolved, key, created: false }
+
+    const diff = await service.diff({ sessionId, turn, path: target })
+    if (diff.kind !== 'text') return { state: null, resolved, key, created: false, reason: `no line comparison (${diff.kind})` }
+    if (diff.baseline === null) {
+      return {
+        state: null,
+        resolved,
+        key,
+        created: false,
+        reason: 'the turn-start text could not be verified against the file on disk',
+      }
+    }
+
+    const state = {
+      turnEndText: readText(resolved.absolute) ?? '',
+      baselineText: diff.baseline,
+      hunks: diff.hunks ?? [],
+      decisions: new Map(),
+      lastHash: diff.currentHash,
+    }
+    working.set(key, state)
+    return { state, resolved, key, created: true, diff }
+  }
+
+  /**
+   * Tell every surface that this turn's decisions changed, so the panel and the
+   * editor never show different facts.
+   *
+   * @param {string} sessionId
+   * @param {number | undefined} turn
+   * @param {string} [path]
+   */
+  function announce(sessionId, turn, path) {
+    try {
+      const byTurn = turns.get(sessionId)
+      const latest = byTurn && byTurn.size > 0 ? [...byTurn.keys()].sort((a, b) => a - b).at(-1) : 0
+      broadcast?.({
+        jsonrpc: '2.0',
+        method: 'review/updated',
+        params: { sessionId, turn: Number(turn ?? latest ?? 0), ...(path ? { path } : {}) },
+      })
+    } catch (error) {
+      log('warn', `could not announce review change: ${String(error)}`)
+    }
+  }
+
+  /** @param {any} state */
+  function counts(state) {
+    const kept = [...state.decisions.values()].filter((value) => value === 'kept').length
+    const reverted = [...state.decisions.values()].filter((value) => value === 'reverted').length
+    return { pending: Math.max(0, state.hunks.length - kept - reverted), kept, reverted }
+  }
+
+  /**
+   * Mark one block as kept. No disk write: the change is already applied.
+   *
+   * @param {{ sessionId: string, turn?: number, path: string, index: number }} params
+   */
+  async function keepHunk({ sessionId, turn, path: target, index }) {
+    const seeded = await seed(sessionId, turn, target)
+    if (!seeded.state) return { reverted: false, reason: seeded.reason }
+    if (!seeded.state.hunks[index]) return { reverted: false, reason: `no hunk at index ${index}` }
+
+    seeded.state.decisions.set(Number(index), 'kept')
+    const { pending, kept, reverted } = counts(seeded.state)
+    announce(sessionId, turn, seeded.resolved.file.path)
+    return { reverted: true, remaining: pending, counts: { pending, kept, reverted } }
+  }
+
+  /**
+   * Revert exactly one block, leaving the file's other changes untouched.
    *
    * @param {{ sessionId: string, turn?: number, path: string, index: number, expected?: string }} params
    */
   async function revertHunk({ sessionId, turn, path: target, index, expected }) {
-    const resolved = resolveFile(sessionId, turn, target)
-    const key = `${sessionId}::${turn ?? 'latest'}::${resolved.file.path}`
-    let state = working.get(key)
-
-    if (!state) {
-      // First touch: the file still equals its turn-end content, so this is the
-      // only moment the whole-file picture can be derived from hunks at all.
-      const diff = await service.diff({ sessionId, turn, path: target })
-      if (diff.kind !== 'text') return { reverted: false, reason: `no line comparison (${diff.kind})` }
-      if (diff.baseline === null) {
-        return { reverted: false, reason: 'the turn-start text could not be verified against the file on disk' }
-      }
-      if (expected !== undefined && expected !== diff.currentHash) {
-        return { reverted: false, reason: 'the file changed since this comparison was taken; refusing to overwrite it' }
-      }
-
-      state = {
-        turnEndText: readText(resolved.absolute) ?? '',
-        hunks: diff.hunks ?? [],
-        reverted: new Set(),
-        lastHash: diff.currentHash,
-      }
-      working.set(key, state)
-    } else {
-      // Later reverts can no longer be re-derived from hunks: the file already
-      // diverges from its turn-end text. Guard against anyone else writing it.
-      const onDisk = contentHash(readText(resolved.absolute))
-      if (onDisk !== state.lastHash) {
-        return {
-          reverted: false,
-          reason: 'the file changed since this block was reverted; refusing to overwrite it',
-        }
-      }
-    }
-
+    const seeded = await seed(sessionId, turn, target)
+    const state = seeded.state
+    if (!state) return { reverted: false, reason: seeded.reason }
     if (!state.hunks[index]) return { reverted: false, reason: `no hunk at index ${index}` }
 
-    state.reverted.add(Number(index))
-    const next = applyReverts(state.turnEndText, state.hunks, state.reverted)
-    fs.writeFileSync(resolved.absolute, next, 'utf8')
+    if (seeded.created) {
+      if (expected !== undefined && expected !== state.lastHash) {
+        return { reverted: false, reason: 'the file changed since this comparison was taken; refusing to overwrite it' }
+      }
+    } else if (contentHash(readText(seeded.resolved.absolute)) !== state.lastHash) {
+      // Somebody edited the file after we last wrote it; never overwrite that.
+      return { reverted: false, reason: 'the file changed since this block was reverted; refusing to overwrite it' }
+    }
+
+    state.decisions.set(Number(index), 'reverted')
+    const revertedIndexes = new Set(
+      [...state.decisions.entries()].filter(([, value]) => value === 'reverted').map(([key]) => key),
+    )
+    const next = applyReverts(state.turnEndText, state.hunks, revertedIndexes)
+    fs.writeFileSync(seeded.resolved.absolute, next, 'utf8')
     state.lastHash = contentHash(next)
 
-    return { reverted: true, remaining: state.hunks.length - state.reverted.size }
+    const { pending, kept, reverted } = counts(state)
+    announce(sessionId, turn, seeded.resolved.file.path)
+    return { reverted: true, remaining: pending, counts: { pending, kept, reverted } }
   }
 
-  /** @type {{ remember: any, forget: any, reset: any, summary: any, diff: any, reject: any, revertHunk: any }} */
+  /**
+   * Turn-level aggregate: only *pending* blocks are affected, so an explicit
+   * editor decision is never overturned by a later card click.
+   *
+   * @param {{ sessionId: string, turn?: number, action: 'keep-all' | 'revert-all' }} params
+   */
+  async function resolve({ sessionId, turn, action }) {
+    const resolved = resolveSeq(sessionId, turn)
+    const summary = service.summary({ sessionId, turn })
+    /** @type {Array<{ path: string, pending: number, kept: number, reverted: number }>} */
+    const results = []
+
+    for (const file of summary.files ?? []) {
+      const seeded = await seed(sessionId, turn, file.path)
+      if (!seeded.state) {
+        results.push({ path: file.path, pending: 0, kept: 0, reverted: 0 })
+        continue
+      }
+      const state = seeded.state
+
+      if (action === 'keep-all') {
+        for (let index = 0; index < state.hunks.length; index += 1) {
+          if (!state.decisions.has(index)) state.decisions.set(index, 'kept')
+        }
+        results.push({ path: file.path, ...counts(state) })
+        continue
+      }
+
+      // revert-all: undo every still-pending block in one write.
+      const revertedIndexes = new Set(
+        [...state.decisions.entries()].filter(([, value]) => value === 'reverted').map(([key]) => key),
+      )
+      let changed = false
+      for (let index = 0; index < state.hunks.length; index += 1) {
+        if (state.decisions.has(index)) continue
+        state.decisions.set(index, 'reverted')
+        revertedIndexes.add(index)
+        changed = true
+      }
+      if (changed) {
+        const next = applyReverts(state.turnEndText, state.hunks, revertedIndexes)
+        fs.writeFileSync(seeded.resolved.absolute, next, 'utf8')
+        state.lastHash = contentHash(next)
+      }
+      results.push({ path: file.path, ...counts(state) })
+    }
+
+    announce(sessionId, turn)
+    return { results }
+  }
+
+  /**
+   * Per-file decision counts for one turn, seeding files that have no decisions
+   * yet so the panel can show real numbers.
+   *
+   * @param {{ sessionId: string, turn?: number }} params
+   */
+  async function state({ sessionId, turn }) {
+    const summary = service.summary({ sessionId, turn })
+    /** @type {Array<{ path: string, display: string, pending: number, kept: number, reverted: number }>} */
+    const files = []
+    for (const file of summary.files ?? []) {
+      const seeded = await seed(sessionId, turn, file.path)
+      files.push({
+        path: file.path,
+        display: String(file.display ?? file.path),
+        ...(seeded.state ? counts(seeded.state) : { pending: 0, kept: 0, reverted: 0 }),
+      })
+    }
+    return { sessionId, turn: Number(summary.turn), files }
+  }
+
+  /** @type {{ remember: any, forget: any, reset: any, summary: any, diff: any, reject: any, revertHunk: any, keepHunk: any, resolve: any, state: any }} */
   const service = {
     remember,
     forget,
     reset,
     revertHunk,
+    keepHunk,
+    resolve,
+    state,
     reject,
 
     /**
@@ -364,6 +507,34 @@ export function createReviewService({ ctx, log }) {
      * @param {{ sessionId: string, turn?: number, path: string }} params
      */
     async diff({ sessionId, turn, path: target }) {
+      // Once a file has decisions, hunks no longer describe it: serve the state
+      // we own so the editor sees the current truth instead of "unverifiable".
+      const key = `${sessionId}::${turn ?? 'latest'}::${target}`
+      const known = working.get(key)
+      if (known) {
+        const resolved = resolveFile(sessionId, turn, target)
+        const absolute = resolved.absolute
+        const current = readText(absolute)
+        return {
+          path: String(resolved.file.path),
+          display: String(resolved.file.display ?? resolved.file.path),
+          absolute,
+          before: true,
+          after: true,
+          kind: 'text',
+          baseline: known.baselineText,
+          current,
+          currentHash: contentHash(current),
+          hunks: known.hunks.map((hunk, index) => ({
+            ...hunk,
+            index,
+            state: known.decisions.get(index) ?? 'pending',
+          })),
+          coarse: false,
+          exact: true,
+        }
+      }
+
       const recorder = requireRecorder()
       const seq = resolveSeq(sessionId, turn)
       const raw = recorder.summary(sessionId, seq)
@@ -412,7 +583,11 @@ export function createReviewService({ ctx, log }) {
           baseline: null,
           current: null,
           currentHash: '',
-          hunks: comparison.hunks ?? [],
+          hunks: (comparison.hunks ?? []).map((/** @type {any} */ hunk, /** @type {number} */ index) => ({
+            ...hunk,
+            index,
+            state: 'pending',
+          })),
           coarse: Boolean(comparison.coarse),
           exact: false,
         }
@@ -430,7 +605,11 @@ export function createReviewService({ ctx, log }) {
           baseline: '',
           current,
           currentHash: contentHash(current),
-          hunks: comparison.hunks ?? [],
+          hunks: (comparison.hunks ?? []).map((/** @type {any} */ hunk, /** @type {number} */ index) => ({
+            ...hunk,
+            index,
+            state: 'pending',
+          })),
           coarse: Boolean(comparison.coarse),
           exact: true,
         }

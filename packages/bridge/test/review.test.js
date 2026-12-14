@@ -551,3 +551,74 @@ test('review/revertHunk refuses when the guard does not match', async () => {
     bridge.dispose()
   }
 })
+
+async function withTwoHunkBridge(fn) {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stirrup-review-'))
+  const file = path.join(cwd, 'note.txt')
+  fs.writeFileSync(file, TWO_HUNK_AFTER)
+  const host = createFakeHost({ cwd, recorder: makeRecorder({ cwd, hunks: TWO_HUNKS }) })
+  const bridge = await startBridge(host)
+  const client = new Client(bridge.socketPath)
+  try {
+    await client.handshake()
+    const created = await client.request(2, 'session/create', { cwd, model: { provider: 'p', model: 'm' } })
+    const sessionId = created.result.sessionId
+    await host.emit('session/event', { id: sessionId }, { seq: 9, type: 'workspace/changes', data: { turn: 1 } })
+    await fn({ client, sessionId, file })
+  } finally {
+    client.close()
+    bridge.dispose()
+  }
+}
+
+test('a kept block survives a later "revert all"', async () => {
+  await withTwoHunkBridge(async ({ client, sessionId, file }) => {
+    const kept = await client.request(3, 'review/keepHunk', { sessionId, turn: 1, path: 'note.txt', index: 0 })
+    assert.equal(kept.result.reverted, true)
+
+    const resolved = await client.request(4, 'review/resolve', { sessionId, turn: 1, action: 'revert-all' })
+    assert.equal(resolved.result.results[0].reverted, 1, 'only the pending block was reverted')
+
+    // Block 0 was explicitly kept: its change must still be in the file.
+    assert.equal(fs.readFileSync(file, 'utf8'), TWO_HUNK_BASE.replace('line2', 'A2'))
+  })
+})
+
+test('a reverted block is not overturned by a later "keep all"', async () => {
+  await withTwoHunkBridge(async ({ client, sessionId, file }) => {
+    await client.request(3, 'review/revertHunk', { sessionId, turn: 1, path: 'note.txt', index: 0 })
+    const resolved = await client.request(4, 'review/resolve', { sessionId, turn: 1, action: 'keep-all' })
+
+    assert.equal(resolved.result.results[0].kept, 1)
+    assert.equal(resolved.result.results[0].reverted, 1)
+    assert.equal(fs.readFileSync(file, 'utf8'), TWO_HUNK_BASE.replace('line9', 'B9'), 'the revert still stands')
+  })
+})
+
+test('"revert all" after one revert restores the remaining block only', async () => {
+  await withTwoHunkBridge(async ({ client, sessionId, file }) => {
+    await client.request(3, 'review/revertHunk', { sessionId, turn: 1, path: 'note.txt', index: 0 })
+    await client.request(4, 'review/resolve', { sessionId, turn: 1, action: 'revert-all' })
+    assert.equal(fs.readFileSync(file, 'utf8'), TWO_HUNK_BASE)
+  })
+})
+
+test('review/state reports pending, kept, and reverted per file', async () => {
+  await withTwoHunkBridge(async ({ client, sessionId }) => {
+    await client.request(3, 'review/revertHunk', { sessionId, turn: 1, path: 'note.txt', index: 0 })
+    await client.request(4, 'review/keepHunk', { sessionId, turn: 1, path: 'note.txt', index: 1 })
+    const state = await client.request(5, 'review/state', { sessionId, turn: 1 })
+    const file = state.result.files[0]
+    assert.deepEqual({ pending: file.pending, kept: file.kept, reverted: file.reverted }, { pending: 0, kept: 1, reverted: 1 })
+  })
+})
+
+test('review/diff keeps working after a block was reverted', async () => {
+  await withTwoHunkBridge(async ({ client, sessionId }) => {
+    await client.request(3, 'review/revertHunk', { sessionId, turn: 1, path: 'note.txt', index: 0 })
+    const diff = await client.request(4, 'review/diff', { sessionId, turn: 1, path: 'note.txt' })
+    assert.equal(diff.result.exact, true, 'served from the decision state, not re-derived')
+    assert.equal(diff.result.baseline, TWO_HUNK_BASE, 'the full turn-start text is still available')
+    assert.deepEqual(diff.result.hunks.map((hunk) => hunk.state), ['reverted', 'pending'])
+  })
+})

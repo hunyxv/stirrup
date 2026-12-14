@@ -267,6 +267,47 @@ export function createDispatcher({
       return
     }
 
+    if (method === 'review/keepHunk') {
+      const sessionId = String(params?.sessionId ?? '')
+      const target = String(params?.path ?? '')
+      const index = Number(params?.index ?? -1)
+      if (!sessions.isOwned(sessionId)) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'review/keepHunk requires a session this bridge owns'))
+        return
+      }
+      if (!target || !Number.isInteger(index) || index < 0) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'review/keepHunk requires a path and a hunk index'))
+        return
+      }
+      reply(resultResponse(id, await review.keepHunk({ sessionId, turn: params?.turn, path: target, index })))
+      return
+    }
+
+    if (method === 'review/resolve') {
+      const sessionId = String(params?.sessionId ?? '')
+      const action = String(params?.action ?? '')
+      if (!sessions.isOwned(sessionId)) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'review/resolve requires a session this bridge owns'))
+        return
+      }
+      if (action !== 'keep-all' && action !== 'revert-all') {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, "review/resolve requires action 'keep-all' or 'revert-all'"))
+        return
+      }
+      reply(resultResponse(id, await review.resolve({ sessionId, turn: params?.turn, action })))
+      return
+    }
+
+    if (method === 'review/state') {
+      const sessionId = String(params?.sessionId ?? '')
+      if (!sessions.isOwned(sessionId)) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'review/state requires a session this bridge owns'))
+        return
+      }
+      reply(resultResponse(id, await review.state({ sessionId, turn: params?.turn })))
+      return
+    }
+
     if (method === 'review/revertHunk') {
       const sessionId = String(params?.sessionId ?? '')
       const target = String(params?.path ?? '')

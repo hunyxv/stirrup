@@ -202,6 +202,9 @@ export interface ReviewSummary {
   deleted: number
 }
 
+/** What the user has decided about one block. Decisions are sticky. */
+export type HunkReviewState = 'pending' | 'kept' | 'reverted'
+
 export interface Hunk {
   oldStart: number
   oldLines: number
@@ -234,7 +237,8 @@ export interface FileDiff {
    * comparison was taken.
    */
   currentHash: string
-  hunks: Hunk[]
+  /** Hunks in file order; each carries its decision state and position. */
+  hunks: Array<Hunk & { index?: number; state?: HunkReviewState }>
   /** The comparison degraded to whole-file replacement (its own timeout). */
   coarse: boolean
   /**
@@ -280,6 +284,39 @@ export interface ReviewRevertHunkParams {
   index: number
   /** Guard: the content hash the editor was displaying. */
   expected?: string
+}
+
+export interface ReviewKeepHunkParams {
+  sessionId: string
+  turn?: number
+  path: string
+  index: number
+}
+
+/** Per-file decision counts for one turn. */
+export interface ReviewFileState {
+  path: string
+  display: string
+  pending: number
+  kept: number
+  reverted: number
+}
+
+export interface ReviewStateResult {
+  sessionId: string
+  turn: number
+  files: ReviewFileState[]
+}
+
+/** Turn-level aggregate action. Only pending blocks are affected. */
+export interface ReviewAggregateParams {
+  sessionId: string
+  turn?: number
+  action: 'keep-all' | 'revert-all'
+}
+
+export interface ReviewAggregateResult {
+  results: Array<{ path: string; pending: number; kept: number; reverted: number }>
 }
 
 export interface ReviewRevertHunkResult {
@@ -423,6 +460,9 @@ export interface ClientRequests {
   'review/accept': { params: ReviewResolveParams; result: Record<string, never> }
   'review/reject': { params: ReviewRejectParams; result: ReviewRejectResult }
   'review/revertHunk': { params: ReviewRevertHunkParams; result: ReviewRevertHunkResult }
+  'review/keepHunk': { params: ReviewKeepHunkParams; result: ReviewRevertHunkResult }
+  'review/resolve': { params: ReviewAggregateParams; result: ReviewAggregateResult }
+  'review/state': { params: SessionRefParams & { turn?: number }; result: ReviewStateResult }
   'checkpoint/restore': { params: CheckpointRestoreParams; result: CheckpointRestoreResult }
   'context/snapshot': { params: Record<string, never>; result: { context: EditorContext | null } }
   'approval/respond': { params: ApprovalRespondParams; result: Record<string, never> }
@@ -444,6 +484,8 @@ export interface ServerNotifications {
   'approval/request': ApprovalRequestNotification
   'question/ask': QuestionAskNotification
   'question/resolved': QuestionResolvedNotification
+  /** A review decision changed; every surface showing that turn must re-render. */
+  'review/updated': { sessionId: string; turn: number; path?: string }
 }
 
 export type ClientMethod = keyof ClientRequests
