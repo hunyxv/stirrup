@@ -622,3 +622,20 @@ test('review/diff keeps working after a block was reverted', async () => {
     assert.deepEqual(diff.result.hunks.map((hunk) => hunk.state), ['reverted', 'pending'])
   })
 })
+
+test('omitting the turn addresses the same state as naming it', async () => {
+  await withTwoHunkBridge(async ({ client, sessionId }) => {
+    await client.request(3, 'review/keepHunk', { sessionId, turn: 1, path: 'note.txt', index: 0 })
+
+    const named = await client.request(4, 'review/state', { sessionId, turn: 1 })
+    const omitted = await client.request(5, 'review/state', { sessionId })
+    assert.deepEqual(
+      { pending: omitted.result.files[0].pending, kept: omitted.result.files[0].kept },
+      { pending: named.result.files[0].pending, kept: named.result.files[0].kept },
+      'a caller that omits the turn must not see a second, empty state',
+    )
+
+    const diff = await client.request(6, 'review/diff', { sessionId, path: 'note.txt' })
+    assert.deepEqual(diff.result.hunks.map((hunk) => hunk.state), ['kept', 'pending'])
+  })
+})

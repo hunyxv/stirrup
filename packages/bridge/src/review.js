@@ -171,6 +171,22 @@ export function createReviewService({ ctx, log, broadcast }) {
     return seq
   }
 
+  /**
+   * The effective turn for a session. Omitted turns mean "the latest one", and
+   * that must be resolved to a number before it is used as a cache key —
+   * otherwise an omitted turn and an explicit turn address two separate states.
+   *
+   * @param {string} sessionId
+   * @param {number | undefined} turn
+   * @returns {number | undefined}
+   */
+  function resolveTurn(sessionId, turn) {
+    const byTurn = turns.get(sessionId)
+    if (!byTurn || byTurn.size === 0) return undefined
+    if (turn !== undefined && turn !== null && byTurn.has(Number(turn))) return Number(turn)
+    return [...byTurn.keys()].sort((a, b) => a - b).at(-1)
+  }
+
   /** @returns {any} */
   function requireRecorder() {
     const service = typeof ctx?.get === 'function' ? ctx.get('workspaceChanges') : undefined
@@ -295,7 +311,7 @@ export function createReviewService({ ctx, log, broadcast }) {
    */
   async function seed(sessionId, turn, target) {
     const resolved = resolveFile(sessionId, turn, target)
-    const key = `${sessionId}::${turn ?? 'latest'}::${resolved.file.path}`
+    const key = `${sessionId}::${resolveTurn(sessionId, turn) ?? 'unknown'}::${resolved.file.path}`
     const existing = working.get(key)
     if (existing) return { state: existing, resolved, key, created: false }
 
@@ -509,7 +525,7 @@ export function createReviewService({ ctx, log, broadcast }) {
     async diff({ sessionId, turn, path: target }) {
       // Once a file has decisions, hunks no longer describe it: serve the state
       // we own so the editor sees the current truth instead of "unverifiable".
-      const key = `${sessionId}::${turn ?? 'latest'}::${target}`
+      const key = `${sessionId}::${resolveTurn(sessionId, turn) ?? 'unknown'}::${target}`
       const known = working.get(key)
       if (known) {
         const resolved = resolveFile(sessionId, turn, target)
