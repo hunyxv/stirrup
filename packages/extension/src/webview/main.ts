@@ -59,7 +59,14 @@ window.addEventListener('message', (event: MessageEvent) => {
     | { type: 'entry'; entry: Entry }
     | { type: 'tool'; callId: string; status: 'ok' | 'error'; result?: string }
     | { type: 'approval-resolved'; requestId: string; outcome: string }
-    | { type: 'change-resolved'; path: string; action: 'accept' | 'reject'; ok: boolean; reason?: string }
+    | {
+        type: 'change-resolved'
+        turn: number
+        path: string
+        action: 'accept' | 'reject'
+        ok: boolean
+        reason?: string
+      }
     | { type: 'clear' }
 
   if (message.type === 'state') {
@@ -77,7 +84,7 @@ window.addEventListener('message', (event: MessageEvent) => {
     return
   }
   if (message.type === 'change-resolved') {
-    markChange(message.path, message.action, message.ok, message.reason)
+    markChange(message.turn, message.path, message.action, message.ok, message.reason)
     return
   }
   if (message.type === 'approval-resolved') {
@@ -197,7 +204,10 @@ function buildChangesCard(changes: ChangesEntry | undefined): HTMLElement {
     })
     actions.append(accept, reject)
 
+    // Two turns can touch the same file, so a path alone is not an identity.
+    supersedeRows(file.path)
     row.dataset.path = file.path
+    row.dataset.key = `${changes?.turn ?? 0}::${file.path}`
     row.append(name, counts, actions)
     row.addEventListener('click', () => {
       api.postMessage({ type: 'openDiff', path: file.path, turn: changes?.turn })
@@ -208,8 +218,34 @@ function buildChangesCard(changes: ChangesEntry | undefined): HTMLElement {
   return card
 }
 
-function markChange(path: string, action: 'accept' | 'reject', ok: boolean, reason?: string): void {
-  const row = logElement.querySelector<HTMLElement>(`.change-row[data-path="${CSS.escape(path)}"]`)
+/**
+ * An newer turn's card describes the same file, so any earlier row for it can
+ * no longer be trusted: its comparison predates the current file content.
+ */
+function supersedeRows(path: string): void {
+  const rows = logElement.querySelectorAll<HTMLElement>(`.change-row[data-path="${CSS.escape(path)}"]`)
+  for (const row of rows) {
+    if (row.classList.contains('resolved')) continue
+    row.querySelector('.change-actions')?.remove()
+    row.classList.add('resolved')
+    const state = document.createElement('span')
+    state.className = 'change-state'
+    state.textContent = '— superseded'
+    state.title = 'A later turn changed this file; this comparison is history only.'
+    row.appendChild(state)
+  }
+}
+
+function markChange(
+  turn: number,
+  path: string,
+  action: 'accept' | 'reject',
+  ok: boolean,
+  reason?: string,
+): void {
+  const row = logElement.querySelector<HTMLElement>(
+    `.change-row[data-key="${CSS.escape(`${turn}::${path}`)}"]`,
+  )
   if (!row) return
 
   const actions = row.querySelector('.change-actions')

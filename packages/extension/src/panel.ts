@@ -128,7 +128,13 @@ export class AgentPanel implements vscode.WebviewViewProvider {
     this.post({ type: 'entry', entry: { kind: 'changes', changes } })
   }
 
-  resolveChange(args: { path: string; action: 'accept' | 'reject'; ok: boolean; reason?: string }): void {
+  resolveChange(args: {
+    turn: number
+    path: string
+    action: 'accept' | 'reject'
+    ok: boolean
+    reason?: string
+  }): void {
     this.post({ type: 'change-resolved', ...args })
   }
 
