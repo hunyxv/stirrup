@@ -35,6 +35,8 @@ interface ChangesEntry {
   added: number
   deleted: number
   files: ChangedFile[]
+  /** Per-file decision counts from the bridge. */
+  state?: Array<{ path: string; pending: number; kept: number; reverted: number }>
 }
 
 interface QuestionEntry {
@@ -408,34 +410,44 @@ function buildChangesCard(changes: ChangesEntry | undefined): HTMLElement {
       counts.append(plus, minus)
     }
 
-    const actions = document.createElement('span')
-    actions.className = 'change-actions'
-    const accept = document.createElement('button')
-    accept.textContent = '✓'
-    accept.title = 'Accept this change (keep the file as it is)'
-    accept.addEventListener('click', (event) => {
-      event.stopPropagation()
-      api.postMessage({ type: 'reviewAction', action: 'accept', path: file.path, turn: changes?.turn })
-    })
-    const reject = document.createElement('button')
-    reject.textContent = '✗'
-    reject.title = 'Reject: restore this file to its turn-start content'
-    reject.addEventListener('click', (event) => {
-      event.stopPropagation()
-      api.postMessage({ type: 'reviewAction', action: 'reject', path: file.path, turn: changes?.turn })
-    })
-    actions.append(accept, reject)
-
     // Two turns can touch the same file, so a path alone is not an identity.
     supersedeRows(file.path)
     row.dataset.path = file.path
     row.dataset.key = `${changes?.turn ?? 0}::${file.path}`
-    row.append(name, counts, actions)
+    const decision = changes?.state?.find((entry) => entry.path === file.path)
+    if (decision) {
+      const progress = document.createElement('span')
+      progress.className = 'change-counts'
+      progress.textContent = `${decision.pending} 待评审`
+      progress.title = `kept ${decision.kept} · reverted ${decision.reverted} · pending ${decision.pending}`
+      row.append(name, counts, progress)
+    } else {
+      row.append(name, counts)
+    }
     row.addEventListener('click', () => {
       api.postMessage({ type: 'openDiff', path: file.path, turn: changes?.turn })
     })
     card.appendChild(row)
   }
+
+  // Turn-level actions: the editor owns per-block decisions, so an aggregate
+  // must never overturn one.
+  const footer = document.createElement('div')
+  footer.className = 'change-actions-footer'
+  const keepAll = document.createElement('button')
+  keepAll.textContent = '全部保留'
+  keepAll.title = 'Mark every remaining block as kept (no file writes)'
+  keepAll.addEventListener('click', () =>
+    api.postMessage({ type: 'reviewAction', action: 'keep-all', turn: changes?.turn }),
+  )
+  const revertAll = document.createElement('button')
+  revertAll.textContent = '全部还原'
+  revertAll.title = 'Revert the blocks that are still pending; blocks you already decided stay as they are'
+  revertAll.addEventListener('click', () =>
+    api.postMessage({ type: 'reviewAction', action: 'revert-all', turn: changes?.turn }),
+  )
+  footer.append(keepAll, revertAll)
+  card.appendChild(footer)
 
   return card
 }

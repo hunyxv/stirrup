@@ -43,6 +43,8 @@ export interface ChangesEntry {
   added: number
   deleted: number
   files: ChangedFile[]
+  /** Per-file decision counts, keyed by the bridge path. */
+  state?: Array<{ path: string; pending: number; kept: number; reverted: number }>
 }
 
 export interface Entry {
@@ -81,7 +83,7 @@ export interface WebviewMessage {
   /** openDiff / reviewAction only */
   path?: string
   turn?: number
-  action?: 'accept' | 'reject'
+  action?: 'accept' | 'reject' | 'keep-all' | 'revert-all'
   /** question only */
   answers?: Array<{ id: string; selected: string[]; custom?: string }>
   cancelled?: boolean
@@ -388,6 +390,14 @@ export class AgentPanel implements vscode.WebviewViewProvider {
   .change-row:hover { background: var(--vscode-list-hoverBackground, rgba(127,127,127,.12)); }
   .change-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .change-counts { flex: none; opacity: .75; }
+  .change-actions-footer {
+    display: flex; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--vscode-panel-border);
+  }
+  .change-actions-footer button {
+    padding: 3px 10px; font-size: 11px;
+    background: var(--vscode-button-secondaryBackground);
+    color: var(--vscode-button-secondaryForeground);
+  }
   .change-actions { flex: none; display: flex; gap: 2px; }
   .change-actions button {
     padding: 0 5px; font-size: 11px; line-height: 16px;

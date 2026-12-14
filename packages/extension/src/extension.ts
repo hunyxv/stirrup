@@ -5,6 +5,7 @@ import path from 'node:path'
 import * as vscode from 'vscode'
 
 import { BASELINE_SCHEME, BaselineProvider, openReviewDiff } from './baseline'
+import { ReviewUI, type FileReview } from './review-ui'
 import { BridgeClient } from './client'
 import { ContextWatcher, collectEditorContext } from './context'
 import { AgentPanel, type WebviewMessage } from './panel'
@@ -17,6 +18,8 @@ let sessionId: string | undefined
 /** Folder this window opened; sessions are matched to it so one workspace keeps one conversation. */
 let workspaceRoot: string | undefined
 let baselineProvider: BaselineProvider | undefined
+let reviewUi: ReviewUI | undefined
+let reviewStatus: vscode.StatusBarItem | undefined
 /** Turn of the most recent change summary, for ad-hoc diff opens. */
 let latestTurn = 0
 /** path -> content hash the user was shown, used as the reject guard. */
@@ -66,6 +69,9 @@ export function activate(context: vscode.ExtensionContext): void {
         })
       }
     }
+    if (method === 'review/updated') {
+      void syncReviewUi()
+    }
     if (method === 'question/ask') {
       const ask = params as {
         requestId?: string
@@ -100,6 +106,32 @@ export function activate(context: vscode.ExtensionContext): void {
   })
 
   baselineProvider = new BaselineProvider(() => client, (line) => output?.appendLine(line))
+  reviewUi = new ReviewUI((line) => output?.appendLine(line))
+  reviewStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 90)
+  reviewStatus.command = 'stirrup.focusFirstHunk'
+
+  context.subscriptions.push(
+    reviewUi,
+    vscode.languages.registerCodeLensProvider(
+      { scheme: 'file' },
+      {
+        provideCodeLenses: (document) => reviewUi?.provideCodeLenses(document) ?? [],
+        onDidChangeCodeLenses: reviewUi.onDidChangeCodeLenses,
+      },
+    ),
+    reviewStatus,
+    vscode.commands.registerCommand('stirrup.noop', () => undefined),
+    vscode.commands.registerCommand('stirrup.keepHunk', (absolute: string, index: number, turn: number) =>
+      void resolveHunk('keep', absolute, index, turn),
+    ),
+    vscode.commands.registerCommand('stirrup.revertHunk', (absolute: string, index: number, turn: number) =>
+      void resolveHunk('revert', absolute, index, turn),
+    ),
+    vscode.commands.registerCommand('stirrup.openFileDiff', (absolute: string, turn: number) =>
+      void openFileDiff(absolute, turn),
+    ),
+    vscode.commands.registerCommand('stirrup.focusFirstHunk', () => void focusFirstHunk()),
+  )
   output.appendLine(`stirrup activated (extension ${String(context.extension.packageJSON.version)})`)
 
   context.subscriptions.push(
@@ -286,11 +318,33 @@ async function handleWebviewMessage(message: WebviewMessage, context: vscode.Ext
   if (message.type === 'reviewAction') {
     const target = message.path
     const action = message.action
-    if (!target || !action || !client?.connected || !sessionId) {
+    if (!action || !client?.connected || !sessionId) {
       panel?.append('error', 'Nothing to resolve: the bridge is disconnected or no session exists yet.')
       return
     }
     const turn = Number(message.turn ?? latestTurn)
+
+    // Turn-level aggregates. The bridge only touches blocks still pending, so a
+    // decision already made in the editor survives this click.
+    if (action === 'keep-all' || action === 'revert-all') {
+      try {
+        await client.request('review/resolve', { sessionId, turn, action })
+        await syncReviewUi()
+        await refreshReview()
+        panel?.append(
+          'info',
+          action === 'keep-all' ? 'kept every pending block' : 'reverted every pending block',
+        )
+      } catch (error) {
+        panel?.append('error', error instanceof Error ? error.message : String(error))
+      }
+      return
+    }
+
+    if (!target) {
+      panel?.append('error', 'Nothing to resolve: no file was given.')
+      return
+    }
 
     try {
       if (action === 'accept') {
@@ -638,6 +692,108 @@ async function resumeSession(targetSessionId: string): Promise<void> {
   }
 }
 
+/**
+ * Rebuild the editor-side review state for the latest turn.
+ *
+ * Block positions come from the bridge's decisions: a reverted block shifts
+ * every later block by (oldLines − newLines), which keeps the CodeLens anchored
+ * correctly even after partial reverts.
+ */
+async function syncReviewUi(): Promise<void> {
+  if (!client?.connected || !sessionId || !reviewUi) return
+  if (client.capabilities?.workspaceChanges !== true) return
+  try {
+    const summary = await client.request('review/summary', { sessionId })
+    const files: FileReview[] = []
+
+    for (const file of summary.files ?? []) {
+      const diff = await client.request('review/diff', { sessionId, turn: summary.turn, path: file.path })
+      if (diff.kind !== 'text') continue
+
+      let delta = 0
+      const hunks = (diff.hunks ?? []).map((hunk, position) => {
+        const index = hunk.index ?? position
+        const state = hunk.state ?? 'pending'
+        const newLines = Number(hunk.newLines ?? 0)
+        const oldLines = Number(hunk.oldLines ?? 0)
+        const added = (hunk.lines ?? []).filter((line) => line.startsWith('+')).length
+        const removed = (hunk.lines ?? []).filter((line) => line.startsWith('-')).length
+        const startLine = Math.max(0, Number(hunk.newStart ?? 1) - 1 + delta)
+        const view = { index, state, startLine, endLine: startLine + Math.max(0, newLines - 1), added, removed }
+        // A reverted block shifts everything that follows it.
+        if (state === 'reverted') delta += oldLines - newLines
+        return view
+      })
+
+      files.push({ absolute: diff.absolute, path: diff.path, display: diff.display, turn: summary.turn, hunks })
+    }
+
+    reviewUi.setTurn(files)
+    updateReviewStatus()
+  } catch (error) {
+    output?.appendLine(`syncReviewUi failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+function updateReviewStatus(): void {
+  if (!reviewStatus || !reviewUi) return
+  const pending = reviewUi.pendingCount
+  if (pending === 0) {
+    reviewStatus.hide()
+    return
+  }
+  reviewStatus.text = `$(git-compare) Stirrup: ${pending} 待评审`
+  reviewStatus.tooltip = 'Click to jump to the first unreviewed block'
+  reviewStatus.show()
+}
+
+/** Apply one block decision; `review/updated` makes both surfaces re-render. */
+async function resolveHunk(kind: 'keep' | 'revert', absolute: string, index: number, turn: number): Promise<void> {
+  const file = reviewUi?.lookup(absolute)
+  if (!file || !client?.connected || !sessionId) return
+  try {
+    const result =
+      kind === 'keep'
+        ? await client.request('review/keepHunk', { sessionId, turn, path: file.path, index })
+        : await client.request('review/revertHunk', { sessionId, turn, path: file.path, index })
+    if (kind === 'revert' && !result.reverted) {
+      panel?.append('error', result.reason ?? 'could not revert this block')
+    }
+    await syncReviewUi()
+  } catch (error) {
+    panel?.append('error', error instanceof Error ? error.message : String(error))
+  }
+}
+
+/** Open the side-by-side comparison for a file the review UI knows. */
+async function openFileDiff(absolute: string, turn: number): Promise<void> {
+  const file = reviewUi?.lookup(absolute)
+  if (!file || !client?.connected || !sessionId) return
+  try {
+    const result = await openReviewDiff(client, { sessionId, turn, path: file.path })
+    if (!result.opened) panel?.append('info', result.reason ?? 'No comparison available.')
+  } catch (error) {
+    panel?.append('error', error instanceof Error ? error.message : String(error))
+  }
+}
+
+/** Jump to the first block that still needs a decision. */
+async function focusFirstHunk(): Promise<void> {
+  for (const absolute of reviewUi?.absolutePaths() ?? []) {
+    const file = reviewUi?.lookup(absolute)
+    if (!file) continue
+    const pending = file.hunks.find((hunk) => hunk.state === 'pending')
+    if (!pending) continue
+    const document = await vscode.workspace.openTextDocument(vscode.Uri.file(file.absolute))
+    const editor = await vscode.window.showTextDocument(document, { preview: false })
+    const line = Math.min(pending.startLine, Math.max(0, document.lineCount - 1))
+    const range = new vscode.Range(line, 0, line, 0)
+    editor.selection = new vscode.Selection(range.start, range.end)
+    editor.revealRange(range, vscode.TextEditorRevealType.InCenter)
+    return
+  }
+}
+
 async function refreshReview(): Promise<void> {
   if (!client?.connected || !sessionId) return
   if (client.capabilities?.workspaceChanges !== true) return
@@ -659,6 +815,21 @@ async function refreshReview(): Promise<void> {
     }
 
     renderedTurns.add(summary.turn)
+    void syncReviewUi()
+
+    // Per-file progress comes from the same decision state the editor shows.
+    let state: Array<{ path: string; pending: number; kept: number; reverted: number }> = []
+    try {
+      const counted = await client.request('review/state', { sessionId, turn: summary.turn })
+      state = counted.files.map((file) => ({
+        path: file.path,
+        pending: file.pending,
+        kept: file.kept,
+        reverted: file.reverted,
+      }))
+    } catch (error) {
+      output?.appendLine(`review/state failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
     output?.appendLine(
       `review: card for turn ${summary.turn} — ${summary.total} file(s) ` +
         `[${summary.files.map((file) => file.display).join(', ')}]`,
