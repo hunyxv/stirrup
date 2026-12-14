@@ -18,6 +18,7 @@ type EntryKind =
   | 'approval'
   | 'question'
   | 'sessions'
+  | 'checkpoints'
   | 'changes'
 
 interface ChangedFile {
@@ -55,8 +56,13 @@ interface SessionsEntry {
   sessions: Array<{ sessionId: string; title: string; cwd: string; updatedAt: number; turns?: number; live?: boolean }>
 }
 
+interface CheckpointsEntry {
+  turns: Array<{ turn: number; files: number; capturedAt: number; turnEndSeq?: number }>
+}
+
 interface Entry {
   kind: EntryKind
+  checkpoints?: CheckpointsEntry
   sessions?: SessionsEntry
   question?: QuestionEntry
   text?: string
@@ -84,6 +90,10 @@ const inputElement = document.getElementById('input') as HTMLTextAreaElement
 
 document.getElementById('new')?.addEventListener('click', () => {
   api.postMessage({ type: 'newSession' })
+})
+
+document.getElementById('rollback')?.addEventListener('click', () => {
+  api.postMessage({ type: 'checkpoints', open: true })
 })
 
 logElement.addEventListener('scroll', () => {
@@ -191,6 +201,10 @@ function addEntry(entry: Entry): void {
       row.appendChild(buildApprovalCard(entry))
       break
     }
+    case 'checkpoints': {
+      row.appendChild(buildCheckpointsCard(entry.checkpoints))
+      break
+    }
     case 'sessions': {
       row.appendChild(buildSessionsCard(entry.sessions))
       break
@@ -219,6 +233,35 @@ function addEntry(entry: Entry): void {
  * multi-select, or free text needs an explicit submit so a stray click cannot
  * answer on the user's behalf.
  */
+function buildCheckpointsCard(entry: CheckpointsEntry | undefined): HTMLElement {
+  const card = document.createElement('div')
+  card.className = 'sessions-card'
+  const title = document.createElement('div')
+  title.className = 'sessions-title'
+  title.textContent = '可回退的轮次 — 回退会分叉对话并把之后的文件改动改回去'
+  card.appendChild(title)
+
+  for (const turn of entry?.turns ?? []) {
+    const row = document.createElement('button')
+    row.className = 'session-row'
+    row.title = 'Roll the conversation and the code back to the end of this turn'
+
+    const name = document.createElement('span')
+    name.className = 'session-title'
+    name.textContent = `第 ${turn.turn} 轮`
+
+    const meta = document.createElement('span')
+    meta.className = 'session-meta'
+    const when = turn.capturedAt ? new Date(turn.capturedAt).toLocaleString() : ''
+    meta.textContent = [`${turn.files} 文件`, when].filter(Boolean).join(' · ')
+
+    row.append(name, meta)
+    row.addEventListener('click', () => api.postMessage({ type: 'restoreCheckpoint', turn: turn.turn }))
+    card.appendChild(row)
+  }
+  return card
+}
+
 function buildSessionsCard(entry: SessionsEntry | undefined): HTMLElement {
   const card = document.createElement('div')
   card.className = 'sessions-card'

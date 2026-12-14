@@ -294,6 +294,20 @@ async function handleWebviewMessage(message: WebviewMessage, context: vscode.Ext
     return
   }
 
+  if (message.type === 'checkpoints') {
+    await showCheckpoints()
+    return
+  }
+
+  if (message.type === 'restoreCheckpoint') {
+    if (typeof message.turn !== 'number') {
+      panel?.append('error', 'Cannot restore: no turn was given.')
+      return
+    }
+    await restoreCheckpoint(message.turn)
+    return
+  }
+
   if (message.type === 'newSession') {
     await startNewSession()
     return
@@ -675,6 +689,72 @@ async function startNewSession(): Promise<void> {
     reviewBaselines.clear()
     baselineProvider?.invalidate()
     panel?.append('info', `new session ${created.sessionId.slice(0, 8)}`)
+  } catch (error) {
+    panel?.append('error', error instanceof Error ? error.message : String(error))
+  }
+}
+
+/** List the turns this session can roll back to. */
+async function showCheckpoints(): Promise<void> {
+  if (!client?.connected || !sessionId) {
+    panel?.append('error', 'Cannot list checkpoints: the bridge is disconnected or no session exists yet.')
+    return
+  }
+  if (client.capabilities?.fork !== true) {
+    panel?.append('info', 'This composition cannot fork, so rollback is unavailable.')
+    return
+  }
+  try {
+    const listed = await client.request('checkpoint/list', { sessionId })
+    if ((listed.turns ?? []).length === 0) {
+      panel?.append('info', 'No checkpoint yet: they are captured when a turn ends.')
+      return
+    }
+    panel?.checkpoints({ turns: listed.turns })
+  } catch (error) {
+    panel?.append('error', error instanceof Error ? error.message : String(error))
+  }
+}
+
+/**
+ * Roll back to the end of `turn`: the conversation is forked (the current
+ * session survives) and later turns' file changes are undone.
+ */
+async function restoreCheckpoint(turn: number): Promise<void> {
+  if (!client?.connected || !sessionId) {
+    panel?.append('error', 'Cannot restore: the bridge is disconnected or no session exists yet.')
+    return
+  }
+  const confirmed = await vscode.window.showWarningMessage(
+    `回到第 ${turn} 轮：对话会分叉出新的会话（当前会话保留），并把第 ${turn} 轮之后的文件改动改回去。继续？`,
+    { modal: true },
+    '回退',
+  )
+  if (confirmed !== '回退') return
+
+  try {
+    const result = await client.request('checkpoint/restore', { sessionId, turn })
+    sessionId = result.sessionId
+    panel?.clear()
+    renderedTurns.clear()
+    highestSeq.clear()
+    lastStatus.clear()
+    reviewHashes.clear()
+    reviewBaselines.clear()
+    baselineProvider?.invalidate()
+    reviewUi?.clear()
+
+    const written = result.files.filter((file) => file.action === 'written').length
+    const deleted = result.files.filter((file) => file.action === 'deleted').length
+    const failed = result.files.filter((file) => file.action === 'failed').length
+    panel?.append(
+      'info',
+      `已回到第 ${turn} 轮：新会话 ${result.sessionId.slice(0, 8)}，` +
+        `文件 ${written} 个写回${deleted ? `、${deleted} 个删除` : ''}${failed ? `、${failed} 个失败` : ''}`,
+    )
+    for (const file of result.files.filter((entry) => entry.action === 'failed')) {
+      panel?.append('error', `${file.path}: ${file.reason ?? 'failed'}`)
+    }
   } catch (error) {
     panel?.append('error', error instanceof Error ? error.message : String(error))
   }

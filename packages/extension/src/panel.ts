@@ -19,6 +19,7 @@ export type EntryKind =
   | 'approval'
   | 'question'
   | 'sessions'
+  | 'checkpoints'
   | 'changes'
 
 export interface QuestionEntry {
@@ -35,6 +36,10 @@ export interface QuestionEntry {
 
 export interface SessionsEntry {
   sessions: Array<{ sessionId: string; title: string; cwd: string; updatedAt: number; turns?: number; live?: boolean }>
+}
+
+export interface CheckpointsEntry {
+  turns: Array<{ turn: number; files: number; capturedAt: number; turnEndSeq?: number }>
 }
 
 export interface ChangesEntry {
@@ -56,6 +61,8 @@ export interface Entry {
   question?: QuestionEntry
   /** sessions entries only */
   sessions?: SessionsEntry
+  /** checkpoints entries only */
+  checkpoints?: CheckpointsEntry
   /** changes entries only */
   changes?: ChangesEntry
   callId?: string
@@ -77,6 +84,8 @@ export interface WebviewMessage {
     | 'reviewAction'
     | 'resumeSession'
     | 'newSession'
+    | 'checkpoints'
+    | 'restoreCheckpoint'
   text?: string
   requestId?: string
   outcome?: 'allowed-once' | 'rejected' | 'cancelled'
@@ -89,6 +98,8 @@ export interface WebviewMessage {
   cancelled?: boolean
   /** resumeSession only */
   sessionId?: string
+  /** open the checkpoint list when a session exists */
+  open?: boolean
 }
 
 /**
@@ -186,6 +197,10 @@ export class AgentPanel implements vscode.WebviewViewProvider {
     this.post({ type: 'entry', entry: { kind: 'sessions', sessions: entry } })
   }
 
+  checkpoints(entry: CheckpointsEntry): void {
+    this.post({ type: 'entry', entry: { kind: 'checkpoints', checkpoints: entry } })
+  }
+
   clear(): void {
     this.post({ type: 'clear' })
   }
@@ -253,7 +268,7 @@ export class AgentPanel implements vscode.WebviewViewProvider {
   #dot.connecting { background: #d29922; }
   #dot.error { background: #f85149; }
   #detail { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #new {
+  #rollback, #new {
     flex: none; padding: 2px 8px; font-size: 11px;
     background: var(--vscode-button-secondaryBackground);
     color: var(--vscode-button-secondaryForeground);
@@ -428,6 +443,7 @@ export class AgentPanel implements vscode.WebviewViewProvider {
 <body>
   <div id="status">
     <span id="dot"></span><span id="detail">not connected</span>
+    <button id="rollback" title="Roll the code and the conversation back to an earlier turn">⏪ 回退</button>
     <button id="new" title="Start a new session instead of continuing this one">＋ New</button>
   </div>
   <div id="log"></div>
