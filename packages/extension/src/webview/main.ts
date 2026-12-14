@@ -59,6 +59,7 @@ window.addEventListener('message', (event: MessageEvent) => {
     | { type: 'entry'; entry: Entry }
     | { type: 'tool'; callId: string; status: 'ok' | 'error'; result?: string }
     | { type: 'approval-resolved'; requestId: string; outcome: string }
+    | { type: 'change-resolved'; path: string; action: 'accept' | 'reject'; ok: boolean; reason?: string }
     | { type: 'clear' }
 
   if (message.type === 'state') {
@@ -73,6 +74,10 @@ window.addEventListener('message', (event: MessageEvent) => {
   }
   if (message.type === 'tool') {
     resolveTool(message.callId, message.status, message.result)
+    return
+  }
+  if (message.type === 'change-resolved') {
+    markChange(message.path, message.action, message.ok, message.reason)
     return
   }
   if (message.type === 'approval-resolved') {
@@ -174,7 +179,26 @@ function buildChangesCard(changes: ChangesEntry | undefined): HTMLElement {
       counts.append(plus, minus)
     }
 
-    row.append(name, counts)
+    const actions = document.createElement('span')
+    actions.className = 'change-actions'
+    const accept = document.createElement('button')
+    accept.textContent = '✓'
+    accept.title = 'Accept this change (keep the file as it is)'
+    accept.addEventListener('click', (event) => {
+      event.stopPropagation()
+      api.postMessage({ type: 'reviewAction', action: 'accept', path: file.path, turn: changes?.turn })
+    })
+    const reject = document.createElement('button')
+    reject.textContent = '✗'
+    reject.title = 'Reject: restore this file to its turn-start content'
+    reject.addEventListener('click', (event) => {
+      event.stopPropagation()
+      api.postMessage({ type: 'reviewAction', action: 'reject', path: file.path, turn: changes?.turn })
+    })
+    actions.append(accept, reject)
+
+    row.dataset.path = file.path
+    row.append(name, counts, actions)
     row.addEventListener('click', () => {
       api.postMessage({ type: 'openDiff', path: file.path, turn: changes?.turn })
     })
@@ -182,6 +206,29 @@ function buildChangesCard(changes: ChangesEntry | undefined): HTMLElement {
   }
 
   return card
+}
+
+function markChange(path: string, action: 'accept' | 'reject', ok: boolean, reason?: string): void {
+  const row = logElement.querySelector<HTMLElement>(`.change-row[data-path="${CSS.escape(path)}"]`)
+  if (!row) return
+
+  const actions = row.querySelector('.change-actions')
+  actions?.remove()
+  row.classList.add('resolved')
+
+  const state = document.createElement('span')
+  state.className = 'change-state'
+  state.textContent = !ok ? '✗ failed' : action === 'accept' ? '✓ kept' : '↺ reverted'
+  state.title = reason ?? ''
+  row.appendChild(state)
+
+  if (!ok && reason) {
+    const note = document.createElement('div')
+    note.className = 'row error'
+    note.textContent = `${path}: ${reason}`
+    logElement.appendChild(note)
+    scrollToEnd()
+  }
 }
 
 function buildApprovalCard(entry: Entry): HTMLElement {

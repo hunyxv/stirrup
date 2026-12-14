@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
@@ -148,10 +149,8 @@ class Client {
   }
 }
 
-function makeRecorder({ cwd, before, after, hunks }) {
-  const state = { summary: undefined, diff: undefined }
+function makeRecorder({ cwd, hunks, before = true, after = true }) {
   return {
-    state,
     summary() {
       return {
         turn: 1,
@@ -163,7 +162,7 @@ function makeRecorder({ cwd, before, after, hunks }) {
       }
     },
     async diff() {
-      return { kind: 'text', path: 'note.txt', display: 'note.txt', before: true, after: true, hunks, coarse: false }
+      return { kind: 'text', path: 'note.txt', display: 'note.txt', before, after, hunks, coarse: false }
     },
   }
 }
@@ -272,6 +271,126 @@ test('without the recorder the capability is off and the method explains why', a
     const summary = await client.request(3, 'review/summary', { sessionId: created.result.sessionId, turn: 1 })
     assert.ok(summary.error)
     assert.match(summary.error.message, /No recorded workspace\/changes|workspace-changes/)
+  } finally {
+    client.close()
+    bridge.dispose()
+  }
+})
+
+const sha256 = (text) => crypto.createHash('sha256').update(text, 'utf8').digest('hex')
+
+test('review/diff reports a content hash for the guard', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stirrup-review-'))
+  fs.writeFileSync(path.join(cwd, 'note.txt'), AFTER)
+  const host = createFakeHost({ cwd, recorder: makeRecorder({ cwd, hunks: HUNKS }) })
+  const bridge = await startBridge(host)
+  const client = new Client(bridge.socketPath)
+  try {
+    await client.handshake()
+    const created = await client.request(2, 'session/create', { cwd, model: { provider: 'p', model: 'm' } })
+    const sessionId = created.result.sessionId
+    await host.emit('session/event', { id: sessionId }, { seq: 9, type: 'workspace/changes', data: { turn: 1 } })
+
+    const diff = await client.request(3, 'review/diff', { sessionId, turn: 1, path: 'note.txt' })
+    assert.equal(diff.result.currentHash, sha256(AFTER))
+  } finally {
+    client.close()
+    bridge.dispose()
+  }
+})
+
+test('review/reject restores the turn-start text exactly', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stirrup-review-'))
+  const file = path.join(cwd, 'note.txt')
+  fs.writeFileSync(file, AFTER)
+  const host = createFakeHost({ cwd, recorder: makeRecorder({ cwd, hunks: HUNKS }) })
+  const bridge = await startBridge(host)
+  const client = new Client(bridge.socketPath)
+  try {
+    await client.handshake()
+    const created = await client.request(2, 'session/create', { cwd, model: { provider: 'p', model: 'm' } })
+    const sessionId = created.result.sessionId
+    await host.emit('session/event', { id: sessionId }, { seq: 9, type: 'workspace/changes', data: { turn: 1 } })
+
+    const rejected = await client.request(3, 'review/reject', {
+      sessionId,
+      turn: 1,
+      paths: ['note.txt'],
+      expected: { 'note.txt': sha256(AFTER) },
+    })
+    assert.equal(rejected.result.results[0].restored, true)
+    assert.equal(fs.readFileSync(file, 'utf8'), BEFORE, 'file restored byte for byte')
+  } finally {
+    client.close()
+    bridge.dispose()
+  }
+})
+
+test('review/reject refuses when the file changed after the comparison', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stirrup-review-'))
+  const file = path.join(cwd, 'note.txt')
+  fs.writeFileSync(file, AFTER)
+  const host = createFakeHost({ cwd, recorder: makeRecorder({ cwd, hunks: HUNKS }) })
+  const bridge = await startBridge(host)
+  const client = new Client(bridge.socketPath)
+  try {
+    await client.handshake()
+    const created = await client.request(2, 'session/create', { cwd, model: { provider: 'p', model: 'm' } })
+    const sessionId = created.result.sessionId
+    await host.emit('session/event', { id: sessionId }, { seq: 9, type: 'workspace/changes', data: { turn: 1 } })
+
+    const rejected = await client.request(3, 'review/reject', {
+      sessionId,
+      turn: 1,
+      paths: ['note.txt'],
+      // The guard the user was shown no longer matches the file.
+      expected: { 'note.txt': sha256('something else entirely') },
+    })
+    assert.equal(rejected.result.results[0].restored, false)
+    assert.match(rejected.result.results[0].reason, /changed after this comparison/)
+    assert.equal(fs.readFileSync(file, 'utf8'), AFTER, 'the user\'s edit is untouched')
+  } finally {
+    client.close()
+    bridge.dispose()
+  }
+})
+
+test('rejecting a file created in this turn removes it', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stirrup-review-'))
+  const file = path.join(cwd, 'note.txt')
+  fs.writeFileSync(file, AFTER)
+  const host = createFakeHost({ cwd, recorder: makeRecorder({ cwd, hunks: [], before: false, after: true }) })
+  const bridge = await startBridge(host)
+  const client = new Client(bridge.socketPath)
+  try {
+    await client.handshake()
+    const created = await client.request(2, 'session/create', { cwd, model: { provider: 'p', model: 'm' } })
+    const sessionId = created.result.sessionId
+    await host.emit('session/event', { id: sessionId }, { seq: 9, type: 'workspace/changes', data: { turn: 1 } })
+
+    const rejected = await client.request(3, 'review/reject', { sessionId, turn: 1, paths: ['note.txt'] })
+    assert.equal(rejected.result.results[0].restored, true)
+    assert.equal(fs.existsSync(file), false, 'a newly created file is removed on reject')
+  } finally {
+    client.close()
+    bridge.dispose()
+  }
+})
+
+test('review/accept is a no-op that reports success', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stirrup-review-'))
+  const host = createFakeHost({ cwd, recorder: makeRecorder({ cwd, hunks: HUNKS }) })
+  const bridge = await startBridge(host)
+  const client = new Client(bridge.socketPath)
+  try {
+    await client.handshake()
+    const created = await client.request(2, 'session/create', { cwd, model: { provider: 'p', model: 'm' } })
+    const accepted = await client.request(3, 'review/accept', {
+      sessionId: created.result.sessionId,
+      turn: 1,
+      paths: ['note.txt'],
+    })
+    assert.deepEqual(accepted.result, {})
   } finally {
     client.close()
     bridge.dispose()

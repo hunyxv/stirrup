@@ -35,13 +35,14 @@ export interface Entry {
 }
 
 export interface WebviewMessage {
-  type: 'prompt' | 'reconnect' | 'doctor' | 'stop' | 'approval' | 'openDiff'
+  type: 'prompt' | 'reconnect' | 'doctor' | 'stop' | 'approval' | 'openDiff' | 'reviewAction'
   text?: string
   requestId?: string
   outcome?: 'allowed-once' | 'rejected' | 'cancelled'
-  /** openDiff only */
+  /** openDiff / reviewAction only */
   path?: string
   turn?: number
+  action?: 'accept' | 'reject'
 }
 
 /**
@@ -125,6 +126,10 @@ export class AgentPanel implements vscode.WebviewViewProvider {
 
   changes(changes: ChangesEntry): void {
     this.post({ type: 'entry', entry: { kind: 'changes', changes } })
+  }
+
+  resolveChange(args: { path: string; action: 'accept' | 'reject'; ok: boolean; reason?: string }): void {
+    this.post({ type: 'change-resolved', ...args })
   }
 
   resolveApproval(requestId: string, outcome: 'allowed-once' | 'rejected' | 'cancelled'): void {
@@ -256,6 +261,13 @@ export class AgentPanel implements vscode.WebviewViewProvider {
   .change-row:hover { background: var(--vscode-list-hoverBackground, rgba(127,127,127,.12)); }
   .change-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .change-counts { flex: none; opacity: .75; }
+  .change-actions { flex: none; display: flex; gap: 2px; }
+  .change-actions button {
+    padding: 0 5px; font-size: 11px; line-height: 16px;
+    background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground);
+  }
+  .change-row.resolved { opacity: .55; }
+  .change-state { flex: none; font-size: 10px; }
   .change-plus { color: #3fb950; }
   .change-minus { color: #f85149; }
   #composer textarea {

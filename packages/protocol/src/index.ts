@@ -226,6 +226,12 @@ export interface FileDiff {
   baseline: string | null
   /** Current on-disk text at review time. */
   current: string | null
+  /**
+   * sha256 of `current` (empty when the file is gone). Echo it back with
+   * `review/reject` so a restore cannot silently overwrite edits made after the
+   * comparison was taken.
+   */
+  currentHash: string
   hunks: Hunk[]
   /** The comparison degraded to whole-file replacement (its own timeout). */
   coarse: boolean
@@ -245,8 +251,17 @@ export interface ReviewFileParams {
 
 export interface ReviewResolveParams {
   sessionId: string
-  turn: number
+  turn?: number
   paths: string[]
+}
+
+/** One guard per restored path: the hash the user was looking at. */
+export interface ReviewRejectParams extends ReviewResolveParams {
+  expected?: Record<string, string>
+}
+
+export interface ReviewRejectResult {
+  results: Array<{ path: string; restored: boolean; reason?: string }>
 }
 
 /** `回退 = fork 一个新会话`; files and conversation rewind together. */
@@ -365,7 +380,7 @@ export interface ClientRequests {
   'review/summary': { params: SessionRefParams & { turn?: number }; result: ReviewSummary }
   'review/diff': { params: ReviewFileParams; result: FileDiff }
   'review/accept': { params: ReviewResolveParams; result: Record<string, never> }
-  'review/reject': { params: ReviewResolveParams; result: Record<string, never> }
+  'review/reject': { params: ReviewRejectParams; result: ReviewRejectResult }
   'checkpoint/restore': { params: CheckpointRestoreParams; result: CheckpointRestoreResult }
   'context/snapshot': { params: Record<string, never>; result: { context: EditorContext | null } }
   'approval/respond': { params: ApprovalRespondParams; result: Record<string, never> }

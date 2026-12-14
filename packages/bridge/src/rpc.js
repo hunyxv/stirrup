@@ -24,8 +24,6 @@ const NOT_IMPLEMENTED = new Set([
   'session/history',
   'model/list',
   'session/selectModel',
-  'review/accept',
-  'review/reject',
   'checkpoint/restore',
   'question/respond',
 ])
@@ -203,6 +201,38 @@ export function createDispatcher({ log, getContext, contextStore, sessions, appr
         return
       }
       reply(resultResponse(id, await review.diff({ sessionId, turn: params?.turn, path: target })))
+      return
+    }
+
+    if (method === 'review/reject') {
+      const sessionId = String(params?.sessionId ?? '')
+      if (!sessions.isOwned(sessionId)) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'review/reject requires a session this bridge owns'))
+        return
+      }
+      const paths = Array.isArray(params?.paths) ? params.paths.map(String) : []
+      if (paths.length === 0) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'review/reject requires at least one path'))
+        return
+      }
+      reply(
+        resultResponse(
+          id,
+          await review.reject({ sessionId, turn: params?.turn, paths, expected: params?.expected }),
+        ),
+      )
+      return
+    }
+
+    if (method === 'review/accept') {
+      // Accepting changes nothing on disk: the edit is already applied. The
+      // call exists so a client can record the decision symmetrically.
+      const sessionId = String(params?.sessionId ?? '')
+      if (!sessions.isOwned(sessionId)) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'review/accept requires a session this bridge owns'))
+        return
+      }
+      reply(resultResponse(id, {}))
       return
     }
 

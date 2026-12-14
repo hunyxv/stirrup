@@ -17,6 +17,8 @@ let sessionId: string | undefined
 let baselineProvider: BaselineProvider | undefined
 /** Turn of the most recent change summary, for ad-hoc diff opens. */
 let latestTurn = 0
+/** path -> content hash the user was shown, used as the reject guard. */
+const reviewHashes = new Map<string, string>()
 /** One turn at a time: a second send while running would fork the conversation. */
 let turnRunning = false
 /** callId -> tool name, for cards awaiting their result. */
@@ -71,6 +73,7 @@ export function deactivate(): void {
   sessionId = undefined
   turnRunning = false
   latestTurn = 0
+  reviewHashes.clear()
   inFlightTools.clear()
   baselineProvider?.invalidate()
   client?.dispose()
@@ -87,6 +90,7 @@ async function connect(context: vscode.ExtensionContext): Promise<void> {
   sessionId = undefined
   turnRunning = false
   latestTurn = 0
+  reviewHashes.clear()
   inFlightTools.clear()
   baselineProvider?.invalidate()
 
@@ -172,9 +176,64 @@ async function handleWebviewMessage(message: WebviewMessage, context: vscode.Ext
     const turn = Number(message.turn ?? latestTurn)
     try {
       const result = await openReviewDiff(client, { sessionId, turn, path: target })
-      if (!result.opened) panel?.append('info', result.reason ?? 'No comparison available.')
+      if (!result.opened) {
+        panel?.append('info', result.reason ?? 'No comparison available.')
+      } else if (result.currentHash) {
+        // Remember what the user actually saw; rejecting later must match it.
+        reviewHashes.set(target, result.currentHash)
+      }
     } catch (error) {
       panel?.append('error', error instanceof Error ? error.message : String(error))
+    }
+    return
+  }
+
+  if (message.type === 'reviewAction') {
+    const target = message.path
+    const action = message.action
+    if (!target || !action || !client?.connected || !sessionId) {
+      panel?.append('error', 'Nothing to resolve: the bridge is disconnected or no session exists yet.')
+      return
+    }
+    const turn = Number(message.turn ?? latestTurn)
+
+    try {
+      if (action === 'accept') {
+        await client.request('review/accept', { sessionId, turn, paths: [target] })
+        panel?.resolveChange({ path: target, action, ok: true })
+        return
+      }
+
+      // Reject must not overwrite edits made after the comparison was shown.
+      let hash = reviewHashes.get(target)
+      if (!hash) {
+        const fresh = await client.request('review/diff', { sessionId, turn, path: target })
+        hash = fresh.currentHash
+      }
+      const result = await client.request('review/reject', {
+        sessionId,
+        turn,
+        paths: [target],
+        expected: { [target]: hash },
+      })
+      const outcome = result.results[0]
+      panel?.resolveChange({
+        path: target,
+        action,
+        ok: Boolean(outcome?.restored),
+        reason: outcome?.reason,
+      })
+      if (outcome?.restored) {
+        reviewHashes.delete(target)
+        baselineProvider?.invalidate()
+      }
+    } catch (error) {
+      panel?.resolveChange({
+        path: target,
+        action,
+        ok: false,
+        reason: error instanceof Error ? error.message : String(error),
+      })
     }
     return
   }

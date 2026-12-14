@@ -12,6 +12,7 @@
  * rather than present a plausible-but-wrong baseline.
  */
 
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -143,10 +144,67 @@ export function createReviewService({ ctx, log }) {
     return service
   }
 
-  return {
+  /**
+   * Restore the turn-start text of the listed files.
+   *
+   * Each write is guarded: the caller echoes the `currentHash` it was shown, so
+   * a file edited after the comparison refuses the restore instead of silently
+   * discarding the user's work.
+   *
+   * @param {{ sessionId: string, turn?: number, paths: string[], expected?: Record<string, string> }} params
+   */
+  async function reject({ sessionId, turn, paths, expected }) {
+    /** @type {Array<{ path: string, restored: boolean, reason?: string }>} */
+    const results = []
+
+    for (const target of paths ?? []) {
+      try {
+        const diff = await service.diff({ sessionId, turn, path: target })
+        if (diff.kind !== 'text') {
+          results.push({ path: target, restored: false, reason: `no line comparison (${diff.kind})` })
+          continue
+        }
+        if (diff.baseline === null) {
+          results.push({ path: target, restored: false, reason: 'turn-start text is unavailable' })
+          continue
+        }
+        if (diff.before === false) {
+          // A file created in this turn: rejecting means removing it.
+          if (fs.existsSync(diff.absolute)) fs.unlinkSync(diff.absolute)
+          results.push({ path: target, restored: true })
+          continue
+        }
+        if (!diff.after) {
+          results.push({ path: target, restored: false, reason: 'the file no longer exists on disk' })
+          continue
+        }
+
+        const guard = expected?.[target] ?? expected?.[diff.path] ?? expected?.[diff.display]
+        if (guard !== undefined && guard !== diff.currentHash) {
+          results.push({
+            path: target,
+            restored: false,
+            reason: 'the file changed after this comparison was taken; refusing to overwrite it',
+          })
+          continue
+        }
+
+        fs.writeFileSync(diff.absolute, diff.baseline, 'utf8')
+        results.push({ path: target, restored: true })
+      } catch (error) {
+        results.push({ path: target, restored: false, reason: String(error) })
+      }
+    }
+
+    return { results }
+  }
+
+  /** @type {{ remember: any, forget: any, reset: any, summary: any, diff: any, reject: any }} */
+  const service = {
     remember,
     forget,
     reset,
+    reject,
 
     /**
      * @param {{ sessionId: string, turn?: number }} params
@@ -197,6 +255,7 @@ export function createReviewService({ ctx, log }) {
           kind: /** @type {'binary' | 'oversized'} */ (comparison.kind),
           baseline: null,
           current: null,
+          currentHash: '',
           hunks: [],
           coarse: false,
           exact: false,
@@ -218,6 +277,7 @@ export function createReviewService({ ctx, log }) {
           kind: 'text',
           baseline: null,
           current: null,
+          currentHash: '',
           hunks: comparison.hunks ?? [],
           coarse: Boolean(comparison.coarse),
           exact: false,
@@ -235,6 +295,7 @@ export function createReviewService({ ctx, log }) {
           kind: 'text',
           baseline: '',
           current,
+          currentHash: contentHash(current),
           hunks: comparison.hunks ?? [],
           coarse: Boolean(comparison.coarse),
           exact: true,
@@ -255,12 +316,15 @@ export function createReviewService({ ctx, log }) {
         kind: 'text',
         baseline: rebuilt.text,
         current,
+        currentHash: contentHash(current),
         hunks: comparison.hunks ?? [],
         coarse: Boolean(comparison.coarse),
         exact: rebuilt.exact,
       }
     },
   }
+
+  return service
 }
 
 /** @param {any} file */
@@ -273,6 +337,14 @@ function mapFile(file) {
     ...(file.binary ? { binary: true } : {}),
     ...(file.oversized ? { oversized: true } : {}),
   }
+}
+
+/**
+ * @param {string | null} text
+ * @returns {string}
+ */
+export function contentHash(text) {
+  return text === null ? '' : crypto.createHash('sha256').update(text, 'utf8').digest('hex')
 }
 
 /**
