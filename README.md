@@ -29,27 +29,71 @@ Stirrup 让 DeepSeek Harness（DSH）的 Agent 能力出现在 VS Code 侧栏里
 
 设计取舍见 [`docs/design/feasibility.zh.md`](docs/design/feasibility.zh.md)，线路契约见 [`docs/protocol.md`](docs/protocol.md)。
 
+## 能做什么
+
+| 能力 | 说明 |
+|---|---|
+| **对话** | 侧栏面板发送 prompt，流式 Markdown 渲染、工具卡片（参数摘要 / 状态 / 结果） |
+| **审批** | agent 申请沙箱升级时，卡片出现在 VS Code 而不是桌面端；拒绝/放行即时回传 |
+| **提问** | `ask_user_question` 渲染成选项卡片，单选点选即答，也可 Skip |
+| **评审** | 每轮改动列出文件；**代码编辑器内逐块** `✓ 保留` / `↺ 还原`（CodeLens + 行高亮），面板按整轮聚合 |
+| **回退** | 「回到第 N 轮」：分叉对话 + 把之后各轮的文件改动改回去 |
+| **会话** | 重开窗口自动续用同工作区的上一个会话、回放历史；`＋ New` 开新会话 |
+| **上下文** | 当前文件 / 选区 / 打开的文件自动随消息注入；`@path` 显式附加文件内容 |
+| **模型** | 面板切换 `provider/model`（宿主无目录服务，故为预填输入框） |
+
+几个刻意的取舍：
+
+- **接受不等于提交**：改动早已落盘，"保留"只是停止追问，所以按钮写 `保留` 而不是 Accept。
+- **决定一旦做出就粘住**：编辑器里保留/还原过的块，面板的「全部保留/全部还原」不会推翻它，只作用于还没决定的块。
+- **回退先分叉再动文件**：该组合无法 fork 时直接报错且不碰文件，避免对话记得后面几轮、磁盘却回退了。
+
 ## 状态
 
-**M1 进行中**：握手、能力协商、编辑器上下文通道、`session/create|resume|prompt|cancel`、事件流转发、`agent/pre-step` 上下文注入已打通。
-已在真实 Desktop（DSH 0.2.2-rc.5）上联调通过：建会话 → 发 prompt → 事件流 → 模型回复 `收到` → `turn/end completed`。
-尚未实现：`session/list`、`session/history`、`review/*`（评审）、`checkpoint/*`（fork 回退）、审批与提问回传。
-联调记录（含两个只有真机才暴露的 bug）见 [`docs/notes/bring-up.md`](docs/notes/bring-up.md)。
+M0 ~ M3 全部完成，M4（发布）进行中。
+
+| 里程碑 | 内容 | 状态 |
+|---|---|---|
+| M0 | UDS + NDJSON + 握手 + prompt + 流式 + cancel + Doctor | ✅ |
+| M1 | 侧栏面板、工具卡片、上下文、模型选择 | ✅ |
+| M2 | 事后基线 + 原生 diff + 接受/拒绝 + 变更列表 | ✅ 并超出：逐块评审、守卫、漂移检测 |
+| M3 | fork 回退、审批 + 提问路由、`@file` 引用 | ✅ |
+| M4 | README、截图、Release、装法说明 | 🔶 |
+| M5 | onboarding、兼容矩阵、Doctor 完整版、Open VSX、Windows Named Pipe | 按需 |
+
+真机联调记录（含只有实机才暴露的问题）见 [`docs/notes/bring-up.md`](docs/notes/bring-up.md)。
+
+## 兼容性
+
+| 组件 | 要求 |
+|---|---|
+| DeepSeek Harness | `>=0.2.2-rc.5 <0.4.0`（已在 **0.3.0-rc.1** 上验证） |
+| VS Code | `^1.85.0` |
+| 平台 | macOS / Linux（UDS）。Windows 需 Named Pipe，尚未实现 |
+
+能力按握手协商，**扩展必须按 `capabilities` 渲染**，不假设：
+`sessions` `cancel` `fork` `approvals` `questions` `workspaceChanges` `stagedFs` `modelSelection` `dshVersion` `editorContext`。
 
 ## 安装
 
 ### 1. DSH 侧（bridge）
 
-在 DeepSeek Harness 里安装本仓库的 `packages/bridge` 子目录：
+二选一：
 
 ```text
+# A. 分享/固定版本：装指定 commit
 plugin_manager install_bundle
   target: "git+https://github.com/hunyxv/stirrup.git#<commit>&path:/packages/bridge"
+
+# B. 本地开发：链接本机检出目录，改完重启即生效
+plugin_manager install_bundle
+  target: "link:/absolute/path/to/stirrup/packages/bridge"
 ```
 
-- 装的是**指定 commit**，升级 = 换 SHA 重装
+- 装的是**指定 commit**（A）或**本机目录**（B），升级 = 换 SHA 或改代码后重启
 - **替换已安装的 bundle 需要重启 DeepSeek Harness** 才会加载新代码
 - 本包**零运行时依赖、无构建步骤**，安装即是源码
+- 插件在 `~/.dsh/stirrup/` 下维护 `bridge.sock`、`bridge.json`、`state.json` 与会话快照
 
 ### 2. VS Code 侧（extension）
 
@@ -62,14 +106,27 @@ code --install-extension stirrup.vsix --force
 > macOS 若 `code` 不在 PATH：VS Code 里执行 `Shell Command: Install 'code' command in PATH`，或直接用
 > `/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code`。
 
+## 边界与已知限制
+
+这些是设计时就知道的，不是"待修 bug"：
+
+| 限制 | 原因 / 出路 |
+|---|---|
+| 评审决定只在内存 | 插件重载即丢（磁盘内容不受影响）；要跨重启存活需把决定与事件序号一起持久化 |
+| 高亮不追手动编辑 | 文件被外部改动（如 `git checkout .`）时**撤掉高亮**而不是画在错行；这是有意的 |
+| 逐块还原有前提 | 该文件首次操作时必须仍等于该轮的 turn-end 内容；之后用缓存的 turn-end 全文重算 |
+| 回退只覆盖被捕获的轮 | 快照从本功能启用后开始；二进制/超限/校验失败的文件会明确拒绝而非跳过 |
+| 面板与桌面端并存 | 审批/提问由 `prepend` 抢先应答；编辑器无客户端时回落桌面 |
+| 无模型目录 | 宿主未提供，`model/list` 只列能说出名字的路由；切换由宿主校验 |
+
 ## 开发
 
 ```bash
 pnpm install
 pnpm typecheck      # 三个包一起类型检查（bridge 用 checkJs）
-pnpm test           # bridge 的协议冒烟测试（node:test，零依赖）
+pnpm test           # bridge 协议/评审/快照/回退测试 + 扩展的 @file 解析测试
 pnpm build          # 打包扩展 → packages/extension/dist
-pnpm package        # 生成 vsix
+pnpm package        # 生成 vsix（首次会用 npx 拉 @vscode/vsce，需要联网）
 pnpm dev            # 打包 + 安装 vsix，并打印当前 HEAD 的 bridge 安装串
 ```
 
