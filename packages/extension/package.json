@@ -2,7 +2,7 @@
   "name": "stirrup",
   "displayName": "Stirrup — DSH Agent Panel",
   "description": "Unofficial. Mount a DeepSeek Harness (DSH) agent in a VS Code sidebar panel, with native diff review.",
-  "version": "0.0.21",
+  "version": "0.0.22",
   "private": true,
   "publisher": "hunyxv",
   "license": "Apache-2.0",
@@ -85,7 +85,8 @@
     "build": "node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
     "typecheck": "tsc -p .",
-    "package": "node esbuild.mjs && npx --yes @vscode/vsce@3 package --no-dependencies --out stirrup.vsix"
+    "package": "node esbuild.mjs && npx --yes @vscode/vsce@3 package --no-dependencies --out stirrup.vsix",
+    "test": "node --test test/*.test.mjs"
   },
   "devDependencies": {
     "@stirrup/protocol": "workspace:*",

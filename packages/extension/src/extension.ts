@@ -5,6 +5,7 @@ import path from 'node:path'
 import * as vscode from 'vscode'
 
 import { BASELINE_SCHEME, BaselineProvider, openReviewDiff } from './baseline'
+import { expandMentions } from './mentions'
 import { ReviewUI, type FileReview } from './review-ui'
 import { BridgeClient } from './client'
 import { ContextWatcher, collectEditorContext } from './context'
@@ -260,9 +261,16 @@ async function handleWebviewMessage(message: WebviewMessage, context: vscode.Ext
     turnRunning = true
     try {
       const id = await ensureSession(context)
+      const expanded = expandPromptMentions(text)
+      if (expanded.included.length > 0) {
+        output?.appendLine(`attached ${expanded.included.join(', ')} for @mentions`)
+      }
+      for (const skipped of expanded.skipped) {
+        panel?.append('info', `@${skipped.written} 未附加：${skipped.reason}`)
+      }
       await client.request('session/prompt', {
         sessionId: id,
-        content: [{ type: 'text', text }],
+        content: [{ type: 'text', text: expanded.text }],
         context: collectEditorContext(),
       })
     } catch (error) {
@@ -291,6 +299,11 @@ async function handleWebviewMessage(message: WebviewMessage, context: vscode.Ext
     } catch (error) {
       panel?.append('error', error instanceof Error ? error.message : String(error))
     }
+    return
+  }
+
+  if (message.type === 'selectModel') {
+    await pickModel()
     return
   }
 
@@ -689,6 +702,77 @@ async function startNewSession(): Promise<void> {
     reviewBaselines.clear()
     baselineProvider?.invalidate()
     panel?.append('info', `new session ${created.sessionId.slice(0, 8)}`)
+  } catch (error) {
+    panel?.append('error', error instanceof Error ? error.message : String(error))
+  }
+}
+
+/**
+ * Turn `@path` mentions into attached file content.
+ *
+ * Only files inside the opened folder are readable, so a mention can never pull
+ * an arbitrary host path into the model's context.
+ */
+function expandPromptMentions(text: string): ReturnType<typeof expandMentions> {
+  const root = workspaceRoot
+  if (!root) return { text, included: [], skipped: [] }
+
+  const resolveInside = (written: string): string | null => {
+    const candidate = path.isAbsolute(written) ? written : path.join(root, written)
+    const resolved = path.resolve(candidate)
+    const relative = path.relative(root, resolved)
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null
+    return relative
+  }
+
+  return expandMentions(text, {
+    resolve: resolveInside,
+    read: (relative: string) => {
+      try {
+        const absolute = path.join(root, relative)
+        const stat = fs.statSync(absolute)
+        if (!stat.isFile()) return null
+        return fs.readFileSync(absolute, 'utf8')
+      } catch {
+        return null
+      }
+    },
+  })
+}
+
+/**
+ * Switch this session's model route.
+ *
+ * The host publishes no catalogue and its contract puts validation on the
+ * caller, so the input is a `provider/model` field prefilled with the current
+ * route instead of a dropdown of options that may not exist.
+ */
+async function pickModel(): Promise<void> {
+  if (!client?.connected || !sessionId) {
+    panel?.append('error', 'Cannot pick a model: the bridge is disconnected or no session exists yet.')
+    return
+  }
+  try {
+    const listed = await client.request('model/list', { sessionId })
+    const current = listed.models.find((model) => model.source === 'session') ?? listed.models[0]
+    const answer = await vscode.window.showInputBox({
+      title: 'Stirrup: 模型路由',
+      prompt: '输入 provider/model（由宿主校验可用性）',
+      value: current ? `${current.provider}/${current.model}` : '',
+      placeHolder: 'provider/model',
+      validateInput: (value) => (value.includes('/') ? undefined : '写成 provider/model'),
+    })
+    if (!answer) return
+
+    const slash = answer.indexOf('/')
+    const provider = answer.slice(0, slash).trim()
+    const model = answer.slice(slash + 1).trim()
+    if (!provider || !model) {
+      panel?.append('error', '模型路由格式应为 provider/model')
+      return
+    }
+    await client.request('session/selectModel', { sessionId, model: { provider, model } })
+    panel?.append('info', `模型已切换为 ${provider}/${model}`)
   } catch (error) {
     panel?.append('error', error instanceof Error ? error.message : String(error))
   }

@@ -19,11 +19,6 @@ export const ERROR_CODES = {
 }
 
 /** Methods that exist in the contract but are not implemented in this milestone. */
-const NOT_IMPLEMENTED = new Set([
-  'model/list',
-  'session/selectModel',
-])
-
 /**
  * @typedef {object} ConnectionState
  * @property {boolean} initialized
@@ -270,6 +265,55 @@ export function createDispatcher({
       return
     }
 
+    if (method === 'model/list') {
+      // The Host exposes no catalogue, and callers own validation (DSH's own
+      // contract for `agent.model.select`). So this lists the routes we can
+      // name — the session's current one and the deployment default — instead
+      // of inventing options the adapter may not support.
+      /** @type {Array<{ provider: string, model: string, reasoningEffort?: string, source: string }>} */
+      const models = []
+      /** @type {Set<string>} */
+      const seen = new Set()
+      const push = (/** @type {any} */ selection, /** @type {string} */ source) => {
+        if (!selection?.provider || !selection?.model) return
+        const key = `${selection.provider}/${selection.model}`
+        if (seen.has(key)) return
+        seen.add(key)
+        models.push({
+          provider: String(selection.provider),
+          model: String(selection.model),
+          ...(selection.reasoningEffort ? { reasoningEffort: String(selection.reasoningEffort) } : {}),
+          source,
+        })
+      }
+      const sessionId = String(params?.sessionId ?? '')
+      if (sessionId && sessions.isOwned(sessionId)) {
+        push(sessions.modelOf(sessionId), 'session')
+      }
+      try {
+        push(sessions.modelRoute(), 'default')
+      } catch {
+        /* no default route configured */
+      }
+      reply(resultResponse(id, { models }))
+      return
+    }
+
+    if (method === 'session/selectModel') {
+      const sessionId = String(params?.sessionId ?? '')
+      const model = params?.model
+      if (!sessions.isOwned(sessionId)) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'session/selectModel requires a session this bridge owns'))
+        return
+      }
+      if (!model?.provider || !model?.model) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'session/selectModel requires provider and model'))
+        return
+      }
+      reply(resultResponse(id, sessions.selectModel(sessionId, model)))
+      return
+    }
+
     if (method === 'checkpoint/list') {
       const sessionId = String(params?.sessionId ?? '')
       if (!sessionId) {
@@ -410,11 +454,6 @@ export function createDispatcher({
 
     if (method === 'session/cancel') {
       reply(resultResponse(id, await sessions.cancel(params)))
-      return
-    }
-
-    if (NOT_IMPLEMENTED.has(method)) {
-      reply(errorResponse(id, ERROR_CODES.METHOD_NOT_FOUND, `${method} is not implemented in this milestone`))
       return
     }
 

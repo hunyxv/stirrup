@@ -124,6 +124,8 @@ export interface ModelSelection {
 export interface ModelInfo extends ModelSelection {
   displayName?: string
   contextWindow?: number
+  /** Why this route is listed: the session's current one, or the deployment default. */
+  source?: 'session' | 'default'
 }
 
 export type PromptContent =
@@ -470,7 +472,7 @@ export interface ClientRequests {
     params: SessionRefParams & { cursor?: number }
     result: { events: SessionEventNotification[]; nextCursor?: number }
   }
-  'model/list': { params: Record<string, never>; result: { models: ModelInfo[] } }
+  'model/list': { params: { sessionId?: string }; result: { models: ModelInfo[] } }
   'session/selectModel': { params: SessionRefParams & { model: ModelSelection }; result: Record<string, never> }
   'review/summary': { params: SessionRefParams & { turn?: number }; result: ReviewSummary }
   'review/diff': { params: ReviewFileParams; result: FileDiff }

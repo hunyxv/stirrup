@@ -23,7 +23,7 @@ const CAPABILITIES = {
   questions: true,
   workspaceChanges: false,
   stagedFs: false,
-  modelSelection: false,
+  modelSelection: true,
   dshVersion: true,
   editorContext: true,
 }

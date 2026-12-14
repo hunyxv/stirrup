@@ -136,9 +136,11 @@ test('ping echoes and unimplemented methods report METHOD_NOT_FOUND', async () =
       assert.equal(pong.result.echo, 'hello')
       assert.equal(typeof pong.result.time, 'number')
 
+      // Every declared method is implemented now; an undeclared one is still
+      // refused rather than silently accepted.
       client.send({ jsonrpc: '2.0', id: 3, method: 'model/list', params: {} })
-      const unimplemented = await client.waitForMessage((message) => message.id === 3)
-      assert.equal(unimplemented.error.code, -32601)
+      const listed = await client.waitForMessage((message) => message.id === 3)
+      assert.ok(Array.isArray(listed.result.models), 'model/list answers with a list')
 
       client.send({ jsonrpc: '2.0', id: 4, method: 'nope/nothing' })
       const unknown = await client.waitForMessage((message) => message.id === 4)

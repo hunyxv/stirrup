@@ -258,6 +258,41 @@ export function createSessionService({
       return { sessionId }
     },
 
+    /**
+     * The route the live agent is actually using.
+     *
+     * @param {string} sessionId
+     * @returns {any}
+     */
+    modelOf(sessionId) {
+      const handle = owned.get(String(sessionId))
+      try {
+        return handle?.agent?.model?.current?.()
+      } catch {
+        return undefined
+      }
+    },
+
+    /**
+     * Switch the live agent's route for future steps.
+     *
+     * @param {string} sessionId
+     * @param {{ provider: string, model: string, reasoningEffort?: string }} selection
+     */
+    selectModel(sessionId, selection) {
+      const handle = owned.get(String(sessionId))
+      if (!handle?.agent?.model?.select) {
+        throw Object.assign(new Error('this session cannot change its model'), { code: 'NO_MODEL_SELECT' })
+      }
+      handle.agent.model.select({
+        provider: String(selection.provider),
+        model: String(selection.model),
+        ...(selection.reasoningEffort ? { reasoningEffort: String(selection.reasoningEffort) } : {}),
+      })
+      log('info', `session ${sessionId} model → ${selection.provider}/${selection.model}`)
+      return {}
+    },
+
     /** The model route a new agent would use right now. @returns {any} */
     modelRoute() {
       return resolveModel(/** @type {any} */ ({}))

@@ -92,6 +92,10 @@ document.getElementById('new')?.addEventListener('click', () => {
   api.postMessage({ type: 'newSession' })
 })
 
+document.getElementById('model')?.addEventListener('click', () => {
+  api.postMessage({ type: 'selectModel' })
+})
+
 document.getElementById('rollback')?.addEventListener('click', () => {
   api.postMessage({ type: 'checkpoints', open: true })
 })

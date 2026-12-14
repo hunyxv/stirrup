@@ -86,6 +86,7 @@ export interface WebviewMessage {
     | 'newSession'
     | 'checkpoints'
     | 'restoreCheckpoint'
+    | 'selectModel'
   text?: string
   requestId?: string
   outcome?: 'allowed-once' | 'rejected' | 'cancelled'
@@ -268,7 +269,7 @@ export class AgentPanel implements vscode.WebviewViewProvider {
   #dot.connecting { background: #d29922; }
   #dot.error { background: #f85149; }
   #detail { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #rollback, #new {
+  #model, #rollback, #new {
     flex: none; padding: 2px 8px; font-size: 11px;
     background: var(--vscode-button-secondaryBackground);
     color: var(--vscode-button-secondaryForeground);
@@ -443,6 +444,7 @@ export class AgentPanel implements vscode.WebviewViewProvider {
 <body>
   <div id="status">
     <span id="dot"></span><span id="detail">not connected</span>
+    <button id="model" title="Switch this session's model route (provider/model)">模型</button>
     <button id="rollback" title="Roll the code and the conversation back to an earlier turn">⏪ 回退</button>
     <button id="new" title="Start a new session instead of continuing this one">＋ New</button>
   </div>
