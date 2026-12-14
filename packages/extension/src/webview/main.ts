@@ -17,6 +17,7 @@ type EntryKind =
   | 'tool'
   | 'approval'
   | 'question'
+  | 'sessions'
   | 'changes'
 
 interface ChangedFile {
@@ -48,8 +49,13 @@ interface QuestionEntry {
   }>
 }
 
+interface SessionsEntry {
+  sessions: Array<{ sessionId: string; title: string; cwd: string; updatedAt: number; turns?: number; live?: boolean }>
+}
+
 interface Entry {
   kind: EntryKind
+  sessions?: SessionsEntry
   question?: QuestionEntry
   text?: string
   requestId?: string
@@ -164,6 +170,10 @@ function addEntry(entry: Entry): void {
       row.appendChild(buildApprovalCard(entry))
       break
     }
+    case 'sessions': {
+      row.appendChild(buildSessionsCard(entry.sessions))
+      break
+    }
     case 'question': {
       row.appendChild(buildQuestionCard(entry.question))
       break
@@ -188,6 +198,37 @@ function addEntry(entry: Entry): void {
  * multi-select, or free text needs an explicit submit so a stray click cannot
  * answer on the user's behalf.
  */
+function buildSessionsCard(entry: SessionsEntry | undefined): HTMLElement {
+  const card = document.createElement('div')
+  card.className = 'sessions-card'
+  const title = document.createElement('div')
+  title.className = 'sessions-title'
+  title.textContent = 'Recent sessions — click one to continue'
+  card.appendChild(title)
+
+  for (const session of entry?.sessions ?? []) {
+    const row = document.createElement('button')
+    row.className = 'session-row'
+    row.title = session.cwd || session.sessionId
+
+    const name = document.createElement('span')
+    name.className = 'session-title'
+    name.textContent = session.title
+
+    const meta = document.createElement('span')
+    meta.className = 'session-meta'
+    const when = session.updatedAt ? new Date(session.updatedAt).toLocaleString() : ''
+    meta.textContent = [session.turns ? `${session.turns} turns` : '', when].filter(Boolean).join(' · ')
+
+    row.append(name, meta)
+    row.addEventListener('click', () => {
+      api.postMessage({ type: 'resumeSession', sessionId: session.sessionId })
+    })
+    card.appendChild(row)
+  }
+  return card
+}
+
 function buildQuestionCard(entry: QuestionEntry | undefined): HTMLElement {
   const card = document.createElement('div')
   card.className = 'question-card'

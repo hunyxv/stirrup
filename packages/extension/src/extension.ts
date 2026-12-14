@@ -14,6 +14,8 @@ let panel: AgentPanel | undefined
 let output: vscode.OutputChannel | undefined
 let contextWatcher: ContextWatcher | undefined
 let sessionId: string | undefined
+/** Folder this window opened; sessions are matched to it so one workspace keeps one conversation. */
+let workspaceRoot: string | undefined
 let baselineProvider: BaselineProvider | undefined
 /** Turn of the most recent change summary, for ad-hoc diff opens. */
 let latestTurn = 0
@@ -166,11 +168,13 @@ async function connect(context: vscode.ExtensionContext): Promise<void> {
     output?.appendLine(
       `connected to bridge ${result.serverInfo.version} (protocol v${result.protocolVersion}) at ${socketPath}`,
     )
+    workspaceRoot = vscode.Uri.parse(workspaceRootUri()).fsPath
     panel.setState({
       status: 'connected',
       detail: `protocol v${result.protocolVersion} · ${socketPath}`,
       capabilities: result.capabilities as unknown as Record<string, boolean>,
     })
+    void continuePreviousSession()
 
     // Editor context flows over the same socket as a notification, so the
     // bridge can render it into the model's next step (no extra HTTP bridge,
@@ -242,6 +246,16 @@ async function handleWebviewMessage(message: WebviewMessage, context: vscode.Ext
     } catch (error) {
       panel?.append('error', error instanceof Error ? error.message : String(error))
     }
+    return
+  }
+
+  if (message.type === 'resumeSession') {
+    const target = message.sessionId
+    if (!target) {
+      panel?.append('error', 'Cannot resume: no session id.')
+      return
+    }
+    await resumeSession(target)
     return
   }
 
@@ -512,6 +526,82 @@ function extractText(data: unknown): string | undefined {
  * Asks the bridge what this turn changed and posts a review card.
  * Runs after every turn; a quiet turn only logs.
  */
+/**
+ * Offer the sessions this bridge recorded, so a restarted editor can pick up
+ * where the user left off instead of starting from scratch.
+ */
+/**
+ * Continue the most recent session recorded for this folder.
+ *
+ * Without this, every window reload adds a session to the Desktop's list, all
+ * of them unrelated — the panel looked like it started over each time, and the
+ * session list filled up with orphaned conversations.
+ */
+async function continuePreviousSession(): Promise<void> {
+  if (!client?.connected || sessionId) return
+  if (client.capabilities?.sessions !== true) return
+  try {
+    const listed = await client.request('session/list', {})
+    const sessions = listed.sessions ?? []
+    if (sessions.length === 0) return
+
+    const mine = sessions.filter((session) => session.cwd && session.cwd === workspaceRoot)
+    const previous = mine[0]
+    if (previous) {
+      output?.appendLine(`auto-resuming ${previous.sessionId} for ${workspaceRoot}`)
+      await resumeSession(previous.sessionId)
+      return
+    }
+    panel?.sessions({ sessions })
+  } catch (error) {
+    output?.appendLine(`could not list sessions: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+async function offerRecentSessions(): Promise<void> {
+  if (!client?.connected) return
+  if (client.capabilities?.sessions !== true) return
+  try {
+    const listed = await client.request('session/list', {})
+    const sessions = listed.sessions ?? []
+    if (sessions.length === 0) return
+    panel?.sessions({ sessions })
+  } catch (error) {
+    output?.appendLine(`session/list failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+/**
+ * Resume a recorded session and replay its transcript into the panel.
+ *
+ * Replay goes through the same renderer as live events, so tool cards pair up
+ * and the transcript looks identical to a conversation that just happened.
+ */
+async function resumeSession(targetSessionId: string): Promise<void> {
+  if (!client?.connected) {
+    panel?.append('error', 'Cannot resume: the bridge is disconnected.')
+    return
+  }
+  try {
+    await client.request('session/resume', { sessionId: targetSessionId })
+    sessionId = targetSessionId
+    panel?.clear()
+    renderedTurns.clear()
+    highestSeq.clear()
+    lastStatus.clear()
+    reviewHashes.clear()
+    reviewBaselines.clear()
+    baselineProvider?.invalidate()
+
+    const history = await client.request('session/history', { sessionId: targetSessionId })
+    panel?.append('info', `session ${targetSessionId.slice(0, 8)} resumed`)
+    for (const event of history.events ?? []) renderSessionEvent(event)
+    panel?.append('info', `replayed ${(history.events ?? []).length} recorded event(s)`)
+  } catch (error) {
+    panel?.append('error', error instanceof Error ? error.message : String(error))
+  }
+}
+
 async function refreshReview(): Promise<void> {
   if (!client?.connected || !sessionId) return
   if (client.capabilities?.workspaceChanges !== true) return

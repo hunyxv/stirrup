@@ -160,6 +160,8 @@ export interface SessionSummary {
   title: string
   cwd: string
   updatedAt: number
+  /** Completed turns recorded for this session, when the bridge knows. */
+  turns?: number
 }
 
 export interface SessionListResult {

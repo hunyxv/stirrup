@@ -20,8 +20,6 @@ export const ERROR_CODES = {
 
 /** Methods that exist in the contract but are not implemented in this milestone. */
 const NOT_IMPLEMENTED = new Set([
-  'session/list',
-  'session/history',
   'model/list',
   'session/selectModel',
   'checkpoint/restore',
@@ -41,13 +39,24 @@ const NOT_IMPLEMENTED = new Set([
  * @property {ReturnType<typeof import('./approvals.js').createApprovalBroker>} approvals
  * @property {ReturnType<typeof import('./review.js').createReviewService>} review
  * @property {ReturnType<typeof import('./questions.js').createQuestionBroker>} questions
+ * @property {ReturnType<typeof import('./history.js').createHistoryStore>} history
  * @property {ReturnType<typeof import('./adapters/index.js').createAdapterRegistry>} adapters
  */
 
 /**
  * @param {DispatcherDeps} deps
  */
-export function createDispatcher({ log, getContext, contextStore, sessions, approvals, review, questions, adapters }) {
+export function createDispatcher({
+  log,
+  getContext,
+  contextStore,
+  sessions,
+  approvals,
+  review,
+  questions,
+  history,
+  adapters,
+}) {
   /**
    * @param {string} line
    * @param {(message: unknown) => void} reply
@@ -176,6 +185,47 @@ export function createDispatcher({ log, getContext, contextStore, sessions, appr
     if (method === 'session/prompt') {
       if (params?.context) contextStore.update(params.context)
       reply(resultResponse(id, await sessions.prompt(params)))
+      return
+    }
+
+    if (method === 'session/list') {
+      const owned = new Set(sessions.listOwned())
+      const list = history
+        .list(30)
+        .map((/** @type {any} */ meta) => ({
+          sessionId: String(meta.sessionId),
+          title: String(meta.title ?? meta.sessionId.slice(0, 8)),
+          cwd: String(meta.cwd ?? ''),
+          updatedAt: Number(meta.updatedAt ?? 0),
+          turns: Number(meta.turns ?? 0),
+          ...(owned.has(String(meta.sessionId)) ? { live: true } : {}),
+        }))
+      reply(resultResponse(id, { sessions: list }))
+      return
+    }
+
+    if (method === 'session/history') {
+      const sessionId = String(params?.sessionId ?? '')
+      if (!sessionId) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'session/history requires a sessionId'))
+        return
+      }
+      const from = Math.max(0, Number(params?.cursor ?? 0))
+      const pageSize = 200
+      const stored = history.read(sessionId, 10_000)
+      const events = (stored.events ?? []).slice(from, from + pageSize).map((/** @type {any} */ event) => ({
+        sessionId,
+        seq: Number(event.seq ?? 0),
+        type: String(event.type ?? 'unknown'),
+        data: event.data ?? null,
+      }))
+      const next = from + pageSize
+      reply(
+        resultResponse(id, {
+          events,
+          ...(next < (stored.events?.length ?? 0) ? { nextCursor: next } : {}),
+        }),
+      )
       return
     }
 

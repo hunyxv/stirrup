@@ -35,6 +35,7 @@ import crypto from 'node:crypto'
  * @property {ModelChoice | null} defaultModel
  * @property {ReturnType<typeof import('./approvals.js').createApprovalBroker>} [broker]
  * @property {ReturnType<typeof import('./questions.js').createQuestionBroker>} [questions]
+ * @property {ReturnType<typeof import('./history.js').createHistoryStore>} [history]
  * @property {string | null} [agentPreset]
  * @property {(sessionId: string, seq: number, data: unknown) => void} [onWorkspaceChanges]
  */
@@ -49,6 +50,7 @@ export function createSessionService({
   defaultModel,
   broker,
   questions,
+  history,
   agentPreset = 'standard',
   onWorkspaceChanges,
 }) {
@@ -95,6 +97,11 @@ export function createSessionService({
           const sessionId = String(session?.id)
           if (!owned.has(sessionId)) return
           const seq = Number(event?.seq ?? 0)
+          try {
+            history?.record(sessionId, seq, String(event?.type ?? ''), event?.data)
+          } catch (error) {
+            log('warn', `could not record transcript: ${String(error)}`)
+          }
           if (event?.type === 'workspace/changes') {
             // The announcement's seq is the key every review lookup needs.
             try {
@@ -153,6 +160,7 @@ export function createSessionService({
       })
 
       owned.set(sessionId, handle)
+      history?.remember(sessionId, { cwd: params.cwd, createdAt: Date.now() })
       log('info', `session ${sessionId} created at ${params.cwd} (${agentOptions.provider}/${agentOptions.model})`)
       return { sessionId }
     },
@@ -173,6 +181,8 @@ export function createSessionService({
       })
 
       owned.set(sessionId, handle)
+      // Keep an existing cwd/title; only touch the timestamp of a resumed entry.
+      history?.remember(sessionId, {})
       log('info', `session ${sessionId} resumed`)
       return { sessionId }
     },

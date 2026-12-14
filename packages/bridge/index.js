@@ -14,6 +14,7 @@ import { createApprovalBroker } from './src/approvals.js'
 import { createContextStore } from './src/context.js'
 import { installContextInjection } from './src/context-inject.js'
 import { createDispatcher } from './src/rpc.js'
+import { createHistoryStore } from './src/history.js'
 import { createQuestionBroker } from './src/questions.js'
 import { createReviewService } from './src/review.js'
 import { createSessionService } from './src/sessions.js'
@@ -65,6 +66,7 @@ export function apply(ctx, config = {}) {
     const hub = { broadcast: () => {}, clientCount: () => 0 }
 
     const paths = resolvePaths(options)
+    const history = createHistoryStore({ dir: paths.dir, log: options.log })
     /** @param {Record<string, unknown>} state */
     const writeState = (state) => {
       try {
@@ -95,6 +97,7 @@ export function apply(ctx, config = {}) {
       defaultModel: options.defaultModel,
       broker: approvals,
       questions,
+      history,
       agentPreset: options.agentPreset,
       onWorkspaceChanges: (sessionId, seq, data) => review.remember(sessionId, seq, data),
     })
@@ -107,6 +110,7 @@ export function apply(ctx, config = {}) {
       approvals,
       review,
       questions,
+      history,
       adapters,
     })
 

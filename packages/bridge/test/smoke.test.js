@@ -136,7 +136,7 @@ test('ping echoes and unimplemented methods report METHOD_NOT_FOUND', async () =
       assert.equal(pong.result.echo, 'hello')
       assert.equal(typeof pong.result.time, 'number')
 
-      client.send({ jsonrpc: '2.0', id: 3, method: 'session/list', params: {} })
+      client.send({ jsonrpc: '2.0', id: 3, method: 'model/list', params: {} })
       const unimplemented = await client.waitForMessage((message) => message.id === 3)
       assert.equal(unimplemented.error.code, -32601)
 

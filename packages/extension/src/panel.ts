@@ -18,6 +18,7 @@ export type EntryKind =
   | 'tool'
   | 'approval'
   | 'question'
+  | 'sessions'
   | 'changes'
 
 export interface QuestionEntry {
@@ -30,6 +31,10 @@ export interface QuestionEntry {
     multiSelect?: boolean
     options?: Array<{ label: string; description?: string }>
   }>
+}
+
+export interface SessionsEntry {
+  sessions: Array<{ sessionId: string; title: string; cwd: string; updatedAt: number; turns?: number; live?: boolean }>
 }
 
 export interface ChangesEntry {
@@ -47,6 +52,8 @@ export interface Entry {
   requestId?: string
   /** question entries only */
   question?: QuestionEntry
+  /** sessions entries only */
+  sessions?: SessionsEntry
   /** changes entries only */
   changes?: ChangesEntry
   callId?: string
@@ -66,6 +73,7 @@ export interface WebviewMessage {
     | 'question'
     | 'openDiff'
     | 'reviewAction'
+    | 'resumeSession'
   text?: string
   requestId?: string
   outcome?: 'allowed-once' | 'rejected' | 'cancelled'
@@ -76,6 +84,8 @@ export interface WebviewMessage {
   /** question only */
   answers?: Array<{ id: string; selected: string[]; custom?: string }>
   cancelled?: boolean
+  /** resumeSession only */
+  sessionId?: string
 }
 
 /**
@@ -167,6 +177,14 @@ export class AgentPanel implements vscode.WebviewViewProvider {
 
   resolveQuestion(requestId: string, outcome: 'answered' | 'cancelled'): void {
     this.post({ type: 'question-resolved', requestId, outcome })
+  }
+
+  sessions(entry: SessionsEntry): void {
+    this.post({ type: 'entry', entry: { kind: 'sessions', sessions: entry } })
+  }
+
+  clear(): void {
+    this.post({ type: 'clear' })
   }
 
   resolveChange(args: {
@@ -291,6 +309,21 @@ export class AgentPanel implements vscode.WebviewViewProvider {
   .approval-actions { display: flex; gap: 6px; }
   .approval-card.done { opacity: .6; }
   .approval-card .resolved { font-size: 11px; }
+  .sessions-card {
+    border: 1px solid var(--vscode-panel-border); border-radius: 4px; overflow: hidden;
+  }
+  .sessions-card > .sessions-title {
+    padding: 5px 8px; font-size: 11px;
+    background: var(--vscode-editorWidget-background, rgba(127,127,127,.06));
+  }
+  .session-row {
+    display: flex; gap: 8px; align-items: baseline; width: 100%;
+    padding: 5px 8px; border: none; border-top: 1px solid var(--vscode-panel-border);
+    background: transparent; color: inherit; cursor: pointer; text-align: left;
+  }
+  .session-row:hover { background: var(--vscode-list-hoverBackground, rgba(127,127,127,.12)); }
+  .session-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+  .session-meta { flex: none; font-size: 10px; opacity: .65; }
   .question-card {
     border: 1px solid var(--vscode-focusBorder, var(--vscode-panel-border));
     border-radius: 4px; padding: 8px; display: flex; flex-direction: column; gap: 8px;
