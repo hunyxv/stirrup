@@ -80,6 +80,10 @@ const dotElement = document.getElementById('dot') as HTMLSpanElement
 const detailElement = document.getElementById('detail') as HTMLSpanElement
 const inputElement = document.getElementById('input') as HTMLTextAreaElement
 
+document.getElementById('new')?.addEventListener('click', () => {
+  api.postMessage({ type: 'newSession' })
+})
+
 logElement.addEventListener('scroll', () => {
   const distance = logElement.scrollHeight - logElement.scrollTop - logElement.clientHeight
   pinnedToEnd = distance < 48

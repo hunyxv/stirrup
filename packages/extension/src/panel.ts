@@ -74,6 +74,7 @@ export interface WebviewMessage {
     | 'openDiff'
     | 'reviewAction'
     | 'resumeSession'
+    | 'newSession'
   text?: string
   requestId?: string
   outcome?: 'allowed-once' | 'rejected' | 'cancelled'
@@ -249,7 +250,12 @@ export class AgentPanel implements vscode.WebviewViewProvider {
   #dot.connected { background: #3fb950; }
   #dot.connecting { background: #d29922; }
   #dot.error { background: #f85149; }
-  #detail { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #detail { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #new {
+    flex: none; padding: 2px 8px; font-size: 11px;
+    background: var(--vscode-button-secondaryBackground);
+    color: var(--vscode-button-secondaryForeground);
+  }
   #log { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 2px; }
   /* A column flex container shrinks its children by default, and a shrunken row
      clips its content while scrollHeight keeps the compressed height: the
@@ -410,7 +416,10 @@ export class AgentPanel implements vscode.WebviewViewProvider {
 </style>
 </head>
 <body>
-  <div id="status"><span id="dot"></span><span id="detail">not connected</span></div>
+  <div id="status">
+    <span id="dot"></span><span id="detail">not connected</span>
+    <button id="new" title="Start a new session instead of continuing this one">＋ New</button>
+  </div>
   <div id="log"></div>
   <div id="composer">
     <textarea id="input" placeholder="让 DSH Agent 做点什么…（⌘/Ctrl+Enter 发送）"></textarea>

@@ -249,6 +249,11 @@ async function handleWebviewMessage(message: WebviewMessage, context: vscode.Ext
     return
   }
 
+  if (message.type === 'newSession') {
+    await startNewSession()
+    return
+  }
+
   if (message.type === 'resumeSession') {
     const target = message.sessionId
     if (!target) {
@@ -577,6 +582,37 @@ async function offerRecentSessions(): Promise<void> {
  * Replay goes through the same renderer as live events, so tool cards pair up
  * and the transcript looks identical to a conversation that just happened.
  */
+/**
+ * Start a conversation that is not the one auto-resumed for this folder.
+ *
+ * Without this the auto-resume would trap the user in a single session with no
+ * way to begin fresh short of reopening the window on another folder.
+ */
+async function startNewSession(): Promise<void> {
+  if (!client?.connected) {
+    panel?.append('error', 'Cannot start a session: the bridge is disconnected.')
+    return
+  }
+  if (!workspaceRoot) {
+    panel?.append('error', 'Cannot start a session: this window has no folder open.')
+    return
+  }
+  try {
+    const created = await client.request('session/create', { cwd: workspaceRoot })
+    sessionId = created.sessionId
+    panel?.clear()
+    renderedTurns.clear()
+    highestSeq.clear()
+    lastStatus.clear()
+    reviewHashes.clear()
+    reviewBaselines.clear()
+    baselineProvider?.invalidate()
+    panel?.append('info', `new session ${created.sessionId.slice(0, 8)}`)
+  } catch (error) {
+    panel?.append('error', error instanceof Error ? error.message : String(error))
+  }
+}
+
 async function resumeSession(targetSessionId: string): Promise<void> {
   if (!client?.connected) {
     panel?.append('error', 'Cannot resume: the bridge is disconnected.')
