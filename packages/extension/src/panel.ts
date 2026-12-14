@@ -10,7 +10,27 @@ export interface PanelState {
   capabilities?: Record<string, boolean>
 }
 
-export type EntryKind = 'user' | 'info' | 'error' | 'assistant' | 'tool' | 'approval' | 'changes'
+export type EntryKind =
+  | 'user'
+  | 'info'
+  | 'error'
+  | 'assistant'
+  | 'tool'
+  | 'approval'
+  | 'question'
+  | 'changes'
+
+export interface QuestionEntry {
+  requestId: string
+  questions: Array<{
+    id: string
+    question: string
+    detail?: string
+    header?: string
+    multiSelect?: boolean
+    options?: Array<{ label: string; description?: string }>
+  }>
+}
 
 export interface ChangesEntry {
   turn: number
@@ -25,6 +45,8 @@ export interface Entry {
   text?: string
   /** approval entries only */
   requestId?: string
+  /** question entries only */
+  question?: QuestionEntry
   /** changes entries only */
   changes?: ChangesEntry
   callId?: string
@@ -35,7 +57,15 @@ export interface Entry {
 }
 
 export interface WebviewMessage {
-  type: 'prompt' | 'reconnect' | 'doctor' | 'stop' | 'approval' | 'openDiff' | 'reviewAction'
+  type:
+    | 'prompt'
+    | 'reconnect'
+    | 'doctor'
+    | 'stop'
+    | 'approval'
+    | 'question'
+    | 'openDiff'
+    | 'reviewAction'
   text?: string
   requestId?: string
   outcome?: 'allowed-once' | 'rejected' | 'cancelled'
@@ -43,6 +73,9 @@ export interface WebviewMessage {
   path?: string
   turn?: number
   action?: 'accept' | 'reject'
+  /** question only */
+  answers?: Array<{ id: string; selected: string[]; custom?: string }>
+  cancelled?: boolean
 }
 
 /**
@@ -126,6 +159,14 @@ export class AgentPanel implements vscode.WebviewViewProvider {
 
   changes(changes: ChangesEntry): void {
     this.post({ type: 'entry', entry: { kind: 'changes', changes } })
+  }
+
+  question(entry: QuestionEntry): void {
+    this.post({ type: 'entry', entry: { kind: 'question', question: entry } })
+  }
+
+  resolveQuestion(requestId: string, outcome: 'answered' | 'cancelled'): void {
+    this.post({ type: 'question-resolved', requestId, outcome })
   }
 
   resolveChange(args: {
@@ -250,6 +291,40 @@ export class AgentPanel implements vscode.WebviewViewProvider {
   .approval-actions { display: flex; gap: 6px; }
   .approval-card.done { opacity: .6; }
   .approval-card .resolved { font-size: 11px; }
+  .question-card {
+    border: 1px solid var(--vscode-focusBorder, var(--vscode-panel-border));
+    border-radius: 4px; padding: 8px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .question-head { font-size: 11px; opacity: .8; text-transform: uppercase; letter-spacing: .04em; }
+  .question-text { font-size: 12px; font-weight: 600; }
+  .question-detail { font-size: 11px; opacity: .75; white-space: pre-wrap; }
+  .question-options { display: flex; flex-direction: column; gap: 4px; }
+  .question-option {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+    padding: 4px 6px; text-align: left; font-size: 11px;
+    background: var(--vscode-button-secondaryBackground);
+    color: var(--vscode-button-secondaryForeground);
+  }
+  .question-option.selected {
+    background: var(--vscode-button-background);
+    color: var(--vscode-button-foreground);
+  }
+  .question-option small { opacity: .7; font-size: 10px; }
+  .question-other {
+    width: 100%; padding: 4px 6px; font-size: 11px;
+    background: var(--vscode-input-background); color: var(--vscode-input-foreground);
+    border: 1px solid var(--vscode-input-border, transparent); border-radius: 2px;
+  }
+  .question-actions { display: flex; gap: 6px; }
+  .question-actions button {
+    padding: 3px 10px; font-size: 11px;
+    background: var(--vscode-button-background); color: var(--vscode-button-foreground);
+  }
+  .question-actions button.secondary {
+    background: var(--vscode-button-secondaryBackground);
+    color: var(--vscode-button-secondaryForeground);
+  }
+  .question-card.resolved { opacity: .55; }
   .changes-card {
     border: 1px solid var(--vscode-panel-border); border-radius: 4px; overflow: hidden;
   }

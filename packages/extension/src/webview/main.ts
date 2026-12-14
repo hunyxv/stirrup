@@ -9,7 +9,15 @@ import { marked } from 'marked'
 
 marked.setOptions({ gfm: true, breaks: true })
 
-type EntryKind = 'user' | 'info' | 'error' | 'assistant' | 'tool' | 'approval' | 'changes'
+type EntryKind =
+  | 'user'
+  | 'info'
+  | 'error'
+  | 'assistant'
+  | 'tool'
+  | 'approval'
+  | 'question'
+  | 'changes'
 
 interface ChangedFile {
   path: string
@@ -28,8 +36,21 @@ interface ChangesEntry {
   files: ChangedFile[]
 }
 
+interface QuestionEntry {
+  requestId: string
+  questions: Array<{
+    id: string
+    question: string
+    detail?: string
+    header?: string
+    multiSelect?: boolean
+    options?: Array<{ label: string; description?: string }>
+  }>
+}
+
 interface Entry {
   kind: EntryKind
+  question?: QuestionEntry
   text?: string
   requestId?: string
   changes?: ChangesEntry
@@ -59,6 +80,7 @@ window.addEventListener('message', (event: MessageEvent) => {
     | { type: 'entry'; entry: Entry }
     | { type: 'tool'; callId: string; status: 'ok' | 'error'; result?: string }
     | { type: 'approval-resolved'; requestId: string; outcome: string }
+    | { type: 'question-resolved'; requestId: string; outcome: 'answered' | 'cancelled' }
     | {
         type: 'change-resolved'
         turn: number
@@ -81,6 +103,10 @@ window.addEventListener('message', (event: MessageEvent) => {
   }
   if (message.type === 'tool') {
     resolveTool(message.callId, message.status, message.result)
+    return
+  }
+  if (message.type === 'question-resolved') {
+    markQuestion(message.requestId, message.outcome)
     return
   }
   if (message.type === 'change-resolved') {
@@ -138,6 +164,10 @@ function addEntry(entry: Entry): void {
       row.appendChild(buildApprovalCard(entry))
       break
     }
+    case 'question': {
+      row.appendChild(buildQuestionCard(entry.question))
+      break
+    }
     case 'changes': {
       row.appendChild(buildChangesCard(entry.changes))
       break
@@ -149,6 +179,138 @@ function addEntry(entry: Entry): void {
 
   logElement.appendChild(row)
   scrollToEnd()
+}
+
+/**
+ * Renders one `ask_user_question` card.
+ *
+ * Single-select questions answer on click; anything with several questions,
+ * multi-select, or free text needs an explicit submit so a stray click cannot
+ * answer on the user's behalf.
+ */
+function buildQuestionCard(entry: QuestionEntry | undefined): HTMLElement {
+  const card = document.createElement('div')
+  card.className = 'question-card'
+  if (!entry) return card
+  card.dataset.key = entry.requestId
+
+  const questions = entry.questions ?? []
+  /** @type {Map<string, { selected: Set<string>; custom: () => string }>} */
+  const state = new Map()
+
+  const only = questions.length === 1 ? questions[0] : undefined
+  const autoAnswer = only !== undefined && only.multiSelect !== true
+
+  for (const question of questions) {
+    const block = document.createElement('div')
+    if (question.header) {
+      const head = document.createElement('div')
+      head.className = 'question-head'
+      head.textContent = question.header
+      block.appendChild(head)
+    }
+    const text = document.createElement('div')
+    text.className = 'question-text'
+    text.textContent = question.question
+    block.appendChild(text)
+
+    if (question.detail) {
+      const detail = document.createElement('div')
+      detail.className = 'question-detail'
+      detail.textContent = question.detail
+      block.appendChild(detail)
+    }
+
+    const selected = new Set<string>()
+    const options = document.createElement('div')
+    options.className = 'question-options'
+
+    for (const option of question.options ?? []) {
+      const button = document.createElement('button')
+      button.className = 'question-option'
+      button.type = 'button'
+      const label = document.createElement('span')
+      label.textContent = option.label
+      button.appendChild(label)
+      if (option.description) {
+        const hint = document.createElement('small')
+        hint.textContent = option.description
+        button.appendChild(hint)
+      }
+      button.addEventListener('click', () => {
+        if (question.multiSelect) {
+          if (selected.has(option.label)) selected.delete(option.label)
+          else selected.add(option.label)
+          button.classList.toggle('selected', selected.has(option.label))
+          return
+        }
+        for (const sibling of options.querySelectorAll('.question-option')) {
+          sibling.classList.remove('selected')
+        }
+        selected.clear()
+        selected.add(option.label)
+        button.classList.add('selected')
+        if (autoAnswer) submit([{ id: question.id, selected: [...selected] }])
+      })
+      options.appendChild(button)
+    }
+    block.appendChild(options)
+
+    const other = document.createElement('input')
+    other.className = 'question-other'
+    other.type = 'text'
+    other.placeholder = 'Other… (optional)'
+    block.appendChild(other)
+
+    state.set(question.id, { selected, custom: () => other.value.trim() })
+    card.appendChild(block)
+  }
+
+  /** @param {Array<{ id: string; selected: string[]; custom?: string }>} answers */
+  function submit(answers: Array<{ id: string; selected: string[]; custom?: string }>): void {
+    if (!active) return
+    active = false
+    api.postMessage({ type: 'question', requestId: entry?.requestId, answers })
+  }
+
+  let active = true
+
+  const actions = document.createElement('div')
+  actions.className = 'question-actions'
+  const send = document.createElement('button')
+  send.textContent = 'Send'
+  send.addEventListener('click', () => {
+    submit(
+      [...state.entries()].map(([id, value]) => {
+        const custom = value.custom()
+        return { id, selected: [...value.selected], ...(custom ? { custom } : {}) }
+      }),
+    )
+  })
+  const skip = document.createElement('button')
+  skip.className = 'secondary'
+  skip.textContent = 'Skip'
+  skip.title = 'Answer with nothing; the agent continues without your choice.'
+  skip.addEventListener('click', () => {
+    if (!active) return
+    active = false
+    api.postMessage({ type: 'question', requestId: entry?.requestId, cancelled: true })
+  })
+  actions.append(send, skip)
+
+  if (!autoAnswer) card.appendChild(actions)
+  return card
+}
+
+function markQuestion(requestId: string, outcome: 'answered' | 'cancelled'): void {
+  const card = logElement.querySelector<HTMLElement>(`.question-card[data-key="${CSS.escape(requestId)}"]`)
+  if (!card) return
+  card.classList.add('resolved')
+  card.querySelector('.question-actions')?.remove()
+  const state = document.createElement('div')
+  state.className = 'question-head'
+  state.textContent = outcome === 'answered' ? 'answered' : 'skipped'
+  card.appendChild(state)
 }
 
 function buildChangesCard(changes: ChangesEntry | undefined): HTMLElement {

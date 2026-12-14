@@ -34,6 +34,7 @@ import crypto from 'node:crypto'
  * @property {(message: unknown) => void} broadcast
  * @property {ModelChoice | null} defaultModel
  * @property {ReturnType<typeof import('./approvals.js').createApprovalBroker>} [broker]
+ * @property {ReturnType<typeof import('./questions.js').createQuestionBroker>} [questions]
  * @property {string | null} [agentPreset]
  * @property {(sessionId: string, seq: number, data: unknown) => void} [onWorkspaceChanges]
  */
@@ -47,6 +48,7 @@ export function createSessionService({
   broadcast,
   defaultModel,
   broker,
+  questions,
   agentPreset = 'standard',
   onWorkspaceChanges,
 }) {
@@ -147,7 +149,7 @@ export function createSessionService({
         // Without joining one, a programmatic agent gets no coding tools.
         meta: { cwd: params.cwd, ...(agentPreset ? { agentPreset } : {}) },
         agentOptions,
-        setup: createScopedSetup({ broker, sessionId, presetId: agentPreset, presets: readPresets(ctx), log }),
+        setup: createScopedSetup({ broker, questions, sessionId, presetId: agentPreset, presets: readPresets(ctx), log }),
       })
 
       owned.set(sessionId, handle)
@@ -167,7 +169,7 @@ export function createSessionService({
       const handle = await ctx.agents.resume({
         resumeSessionId: sessionId,
         ...(defaultModel ? { agentOptions: defaultModel } : {}),
-        setup: createScopedSetup({ broker, sessionId, presetId: null, presets: readPresets(ctx), log }),
+        setup: createScopedSetup({ broker, questions, sessionId, presetId: null, presets: readPresets(ctx), log }),
       })
 
       owned.set(sessionId, handle)
@@ -238,16 +240,18 @@ export function createSessionService({
  *   1. join the deployment's preset roster, which is where the Desktop keeps
  *      model-facing rows (tools, prompt sections) — recording `meta.agentPreset`
  *      alone only labels the session, it does not compose them;
- *   2. install this session's approval answerer on the same scoped context.
+ *   2. install this session's approval and question answerers on the same
+ *      scoped context.
  *
  * @param {object} deps
  * @param {ReturnType<typeof import('./approvals.js').createApprovalBroker> | undefined} deps.broker
+ * @param {ReturnType<typeof import('./questions.js').createQuestionBroker> | undefined} deps.questions
  * @param {string} deps.sessionId
  * @param {string | null} deps.presetId
  * @param {{ mount: (ctx: any, id?: string) => Promise<unknown> } | undefined} deps.presets
  * @param {(level: 'info'|'warn'|'error', message: string) => void} deps.log
  */
-function createScopedSetup({ broker, sessionId, presetId, presets, log }) {
+function createScopedSetup({ broker, questions, sessionId, presetId, presets, log }) {
   return async (/** @type {any} */ agentCtx) => {
     if (presetId && presets && typeof presets.mount === 'function') {
       try {
@@ -256,6 +260,17 @@ function createScopedSetup({ broker, sessionId, presetId, presets, log }) {
         log('error', `could not join agent preset "${presetId}": ${String(error)}`)
       }
     }
+    if (questions && typeof agentCtx?.on === 'function') {
+      const answerer = questions.createAnswerer(sessionId)
+      // Same ordering rule as approvals: the Desktop answerer registers first,
+      // so we must sit ahead of it to answer for our own agent.
+      try {
+        agentCtx.on('user-questions/request', answerer, { prepend: true })
+      } catch {
+        agentCtx.on('user-questions/request', answerer)
+      }
+    }
+
     if (broker && typeof agentCtx?.on === 'function') {
       const answerer = broker.createAnswerer(sessionId)
       // `prepend` puts this ahead of the Desktop UI answerer, which is registered

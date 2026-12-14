@@ -21,7 +21,7 @@ const CAPABILITIES = {
   cancel: true,
   fork: false,
   approvals: true,
-  questions: false,
+  questions: true,
   workspaceChanges: false,
   stagedFs: false,
   modelSelection: false,

@@ -24,7 +24,7 @@ export interface Capabilities {
   fork: boolean
   /** `approval/request` round-trips to the panel. */
   approvals: boolean
-  /** `question/ask` round-trips to the panel. */
+  /** `question/request` round-trips to the panel and `question/respond` is implemented. */
   questions: boolean
   /** `review/summary | diff` implemented. */
   workspaceChanges: boolean
@@ -303,7 +303,9 @@ export interface QuestionAnswer {
 
 export interface QuestionRespondParams {
   requestId: string
+  /** Structured answers, one per question id. Absent when the user dismisses the card. */
   answers?: QuestionAnswer[]
+  /** The user dismissed the card: the agent is told the question was skipped. */
   cancelled?: boolean
 }
 
@@ -357,13 +359,23 @@ export interface ApprovalRequestNotification {
 export interface QuestionAskNotification {
   requestId: string
   sessionId: string
+  /** The tool call the card is keyed by, when the host provides one. */
+  callId?: string
   questions: Array<{
     id: string
     question: string
+    /** Supporting detail, rendered with the question but kept out of option labels. */
+    detail?: string
     header?: string
     multiSelect?: boolean
     options?: Array<{ label: string; description?: string }>
   }>
+}
+
+/** The question is no longer pending: answered, timed out, or withdrawn. */
+export interface QuestionResolvedNotification {
+  requestId: string
+  outcome: 'answered' | 'cancelled'
 }
 
 // ---------------------------------------------------------------------------
@@ -392,7 +404,7 @@ export interface ClientRequests {
   'checkpoint/restore': { params: CheckpointRestoreParams; result: CheckpointRestoreResult }
   'context/snapshot': { params: Record<string, never>; result: { context: EditorContext | null } }
   'approval/respond': { params: ApprovalRespondParams; result: Record<string, never> }
-  'question/respond': { params: QuestionRespondParams; result: Record<string, never> }
+  'question/respond': { params: QuestionRespondParams; result: { matched: boolean } }
 }
 
 /** client → bridge, no reply expected */
@@ -409,6 +421,7 @@ export interface ServerNotifications {
   'turn/changes': TurnChangesNotification
   'approval/request': ApprovalRequestNotification
   'question/ask': QuestionAskNotification
+  'question/resolved': QuestionResolvedNotification
 }
 
 export type ClientMethod = keyof ClientRequests

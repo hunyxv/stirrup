@@ -27,6 +27,7 @@ function parseArgs(argv) {
     dumpAll: false,
     approve: false,
     review: false,
+    answer: false,
   }
   for (let i = 2; i < argv.length; i += 1) {
     const key = argv[i]
@@ -38,6 +39,7 @@ function parseArgs(argv) {
     else if (key === '--socket') (options.socket = value), (i += 1)
     else if (key === '--approve') options.approve = true
     else if (key === '--review') options.review = true
+    else if (key === '--answer') options.answer = true
     else if (key === '--dump-all') options.dumpAll = true
   }
   return options
@@ -80,6 +82,19 @@ socket.on('data', (chunk) => {
     }
     events.push(message)
     if (message.params?.type === 'turn/end') sawTurnEnd = true
+    if (message.method === 'question/ask') {
+      const requestId = message.params?.requestId
+      const questions = message.params?.questions ?? []
+      say(`question   ${questions.map((/** @type {any} */ q) => q.question).join(' | ')}`)
+      if (options.answer && requestId) {
+        const answers = questions.map((/** @type {any} */ q) => ({
+          id: String(q.id),
+          selected: q.options?.[0] ? [String(q.options[0].label)] : [],
+        }))
+        say(`answering  ${JSON.stringify(answers)}`)
+        void request('question/respond', { requestId, answers })
+      }
+    }
     if (message.method === 'approval/request') {
       const requestId = message.params?.requestId
       say(`approval   ${message.params?.toolName} — ${message.params?.reason ?? 'no reason'}`)

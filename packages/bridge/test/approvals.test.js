@@ -16,6 +16,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 function createFakeHost() {
   /** @type {Map<string, Array<(...args: any[]) => any>>} */
   const rootListeners = new Map()
+  /** Agent-scoped listeners, keyed `${sessionId}:${event}` like a real waterfall. */
   /** @type {Map<string, Array<(...args: any[]) => any>>} */
   const scopedListeners = new Map()
   const cleanups = []
@@ -48,10 +49,11 @@ function createFakeHost() {
         if (typeof options.setup === 'function') {
           options.setup(
             {
-              on(event, listener) {
-                const list = scopedListeners.get(sessionId) ?? []
+              on(event, listener, _options) {
+                const key = `${sessionId}:${event}`
+                const list = scopedListeners.get(key) ?? []
                 list.push(listener)
-                scopedListeners.set(sessionId, list)
+                scopedListeners.set(key, list)
                 return () => {}
               },
             },
@@ -64,10 +66,11 @@ function createFakeHost() {
         const sessionId = String(options.resumeSessionId)
         const agent = makeAgent(sessionId)
         if (typeof options.setup === 'function') {
-          options.setup({ on(event, listener) {
-            const list = scopedListeners.get(sessionId) ?? []
+          options.setup({ on(event, listener, _options) {
+            const key = `${sessionId}:${event}`
+            const list = scopedListeners.get(key) ?? []
             list.push(listener)
-            scopedListeners.set(sessionId, list)
+            scopedListeners.set(key, list)
             return () => {}
           } }, agent)
         }
@@ -79,15 +82,24 @@ function createFakeHost() {
   return {
     ctx,
     disposers: cleanups,
-    /** Dispatch an approval through the agent-scoped answerer, like DSH does. */
-    async ask(sessionId, req, nextOutcome = 'unavailable') {
-      const listeners = scopedListeners.get(sessionId) ?? []
-      assert.ok(listeners.length > 0, `no scoped approval answerer for ${sessionId}`)
+    /**
+     * Dispatch through the agent-scoped waterfall, like DSH does: each listener
+     * either claims the request or calls next() to hand it to the following one.
+     */
+    async ask(sessionId, req, nextOutcome = 'unavailable', event = 'approval/request') {
+      const listeners = scopedListeners.get(`${sessionId}:${event}`) ?? []
+      assert.ok(listeners.length > 0, `no scoped ${event} answerer for ${sessionId}`)
       let delegated = false
-      const outcome = await listeners[0](req, async () => {
-        delegated = true
-        return nextOutcome
-      })
+
+      const run = async (/** @type {number} */ index) => {
+        if (index >= listeners.length) {
+          delegated = true
+          return nextOutcome
+        }
+        return listeners[index](req, () => run(index + 1))
+      }
+
+      const outcome = await run(0)
       return { outcome, delegated }
     },
   }

@@ -64,6 +64,26 @@ export function activate(context: vscode.ExtensionContext): void {
         })
       }
     }
+    if (method === 'question/ask') {
+      const ask = params as {
+        requestId?: string
+        questions?: Array<{
+          id: string
+          question: string
+          detail?: string
+          header?: string
+          multiSelect?: boolean
+          options?: Array<{ label: string; description?: string }>
+        }>
+      }
+      if (ask?.requestId && Array.isArray(ask.questions)) {
+        panel?.question({ requestId: ask.requestId, questions: ask.questions })
+      }
+    }
+    if (method === 'question/resolved') {
+      const resolved = params as { requestId?: string; outcome?: 'answered' | 'cancelled' }
+      if (resolved?.requestId) panel?.resolveQuestion(resolved.requestId, resolved.outcome ?? 'cancelled')
+    }
     if (method === 'agent/status') {
       const statusParams = params as { sessionId?: string; status?: string }
       const key = String(statusParams?.sessionId ?? 'default')
@@ -219,6 +239,25 @@ async function handleWebviewMessage(message: WebviewMessage, context: vscode.Ext
         if (result.currentHash) reviewHashes.set(key, result.currentHash)
         if (typeof result.baseline === 'string') reviewBaselines.set(key, result.baseline)
       }
+    } catch (error) {
+      panel?.append('error', error instanceof Error ? error.message : String(error))
+    }
+    return
+  }
+
+  if (message.type === 'question') {
+    const requestId = message.requestId
+    if (!requestId || !client?.connected) {
+      panel?.append('error', 'Cannot answer: the bridge is disconnected.')
+      return
+    }
+    try {
+      await client.request('question/respond', {
+        requestId,
+        ...(message.cancelled
+          ? { cancelled: true }
+          : { answers: message.answers ?? [] }),
+      })
     } catch (error) {
       panel?.append('error', error instanceof Error ? error.message : String(error))
     }

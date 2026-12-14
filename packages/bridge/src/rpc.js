@@ -25,7 +25,6 @@ const NOT_IMPLEMENTED = new Set([
   'model/list',
   'session/selectModel',
   'checkpoint/restore',
-  'question/respond',
 ])
 
 /**
@@ -41,13 +40,14 @@ const NOT_IMPLEMENTED = new Set([
  * @property {ReturnType<typeof import('./sessions.js').createSessionService>} sessions
  * @property {ReturnType<typeof import('./approvals.js').createApprovalBroker>} approvals
  * @property {ReturnType<typeof import('./review.js').createReviewService>} review
+ * @property {ReturnType<typeof import('./questions.js').createQuestionBroker>} questions
  * @property {ReturnType<typeof import('./adapters/index.js').createAdapterRegistry>} adapters
  */
 
 /**
  * @param {DispatcherDeps} deps
  */
-export function createDispatcher({ log, getContext, contextStore, sessions, approvals, review, adapters }) {
+export function createDispatcher({ log, getContext, contextStore, sessions, approvals, review, questions, adapters }) {
   /**
    * @param {string} line
    * @param {(message: unknown) => void} reply
@@ -176,6 +176,19 @@ export function createDispatcher({ log, getContext, contextStore, sessions, appr
     if (method === 'session/prompt') {
       if (params?.context) contextStore.update(params.context)
       reply(resultResponse(id, await sessions.prompt(params)))
+      return
+    }
+
+    if (method === 'question/respond') {
+      const requestId = String(params?.requestId ?? '')
+      if (!requestId) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'question/respond requires a requestId'))
+        return
+      }
+      const matched = params?.cancelled === true
+        ? questions.cancel(requestId)
+        : questions.respond(requestId, params?.answers ?? [])
+      reply(resultResponse(id, { matched }))
       return
     }
 

@@ -14,6 +14,7 @@ import { createApprovalBroker } from './src/approvals.js'
 import { createContextStore } from './src/context.js'
 import { installContextInjection } from './src/context-inject.js'
 import { createDispatcher } from './src/rpc.js'
+import { createQuestionBroker } from './src/questions.js'
 import { createReviewService } from './src/review.js'
 import { createSessionService } from './src/sessions.js'
 import fs from 'node:fs'
@@ -73,6 +74,13 @@ export function apply(ctx, config = {}) {
       }
     }
 
+    const questions = createQuestionBroker({
+      log: options.log,
+      broadcast: (message) => hub.broadcast(message),
+      clientCount: () => hub.clientCount(),
+      onChange: (stats) => writeState({ approvals: approvals.stats, questions: stats, sessions: sessions.listOwned(), clients: hub.clientCount() }),
+    })
+
     const approvals = createApprovalBroker({
       log: options.log,
       broadcast: (message) => hub.broadcast(message),
@@ -86,6 +94,7 @@ export function apply(ctx, config = {}) {
       broadcast: (message) => hub.broadcast(message),
       defaultModel: options.defaultModel,
       broker: approvals,
+      questions,
       agentPreset: options.agentPreset,
       onWorkspaceChanges: (sessionId, seq, data) => review.remember(sessionId, seq, data),
     })
@@ -97,6 +106,7 @@ export function apply(ctx, config = {}) {
       sessions,
       approvals,
       review,
+      questions,
       adapters,
     })
 
@@ -142,6 +152,7 @@ export function apply(ctx, config = {}) {
     return () => {
       stopInjection()
       approvals.releaseAll()
+      questions.releaseAll()
       review.reset()
       sessions.dispose()
       server.dispose()
