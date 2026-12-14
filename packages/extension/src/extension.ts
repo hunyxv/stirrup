@@ -737,10 +737,38 @@ async function syncReviewUi(): Promise<void> {
         const state = hunk.state ?? 'pending'
         const newLines = Number(hunk.newLines ?? 0)
         const oldLines = Number(hunk.oldLines ?? 0)
-        const added = (hunk.lines ?? []).filter((line) => line.startsWith('+')).length
-        const removed = (hunk.lines ?? []).filter((line) => line.startsWith('-')).length
-        const startLine = Math.max(0, Number(hunk.newStart ?? 1) - 1 + delta)
-        const view = { index, state, startLine, endLine: startLine + Math.max(0, newLines - 1), added, removed }
+        const lines = hunk.lines ?? []
+        const added = lines.filter((line) => line.startsWith('+')).length
+        const removed = lines.filter((line) => line.startsWith('-')).length
+
+        // `newStart`/`newLines` span the whole hunk *including its context*, so
+        // painting that range would highlight lines nobody touched. Walk the
+        // body instead and keep only the lines the hunk actually changed.
+        let cursor = Math.max(0, Number(hunk.newStart ?? 1) - 1)
+        let firstChanged = -1
+        let lastChanged = -1
+        for (const line of lines) {
+          const kind = line.charAt(0)
+          if (kind === '+') {
+            if (firstChanged < 0) firstChanged = cursor
+            lastChanged = cursor
+            cursor += 1
+          } else if (kind === ' ') {
+            cursor += 1
+          } else if (kind === '-' && firstChanged < 0) {
+            // A pure deletion has no new-side lines: mark where it happened.
+            firstChanged = cursor
+            lastChanged = cursor
+          }
+        }
+        if (firstChanged < 0) {
+          firstChanged = cursor
+          lastChanged = cursor
+        }
+
+        const startLine = Math.max(0, firstChanged + delta)
+        const endLine = Math.max(startLine, lastChanged + delta)
+        const view = { index, state, startLine, endLine, added, removed }
         // A reverted block shifts everything that follows it.
         if (state === 'reverted') delta += oldLines - newLines
         return view
