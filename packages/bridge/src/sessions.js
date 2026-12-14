@@ -240,6 +240,24 @@ export function createSessionService({
       return [...owned.keys()]
     },
 
+    /**
+     * Take ownership of a session that is already attached to an agent (a
+     * fork): its events start flowing and the bridge answers its approvals.
+     *
+     * @param {string} sessionId
+     * @param {any} handle
+     */
+    adopt(sessionId, handle) {
+      owned.set(String(sessionId), handle)
+      log('info', `session ${sessionId} adopted (fork)`)
+      return { sessionId }
+    },
+
+    /** The model route a new agent would use right now. @returns {any} */
+    modelRoute() {
+      return resolveModel(/** @type {any} */ ({}))
+    },
+
     dispose() {
       for (const dispose of disposers) {
         try {
@@ -270,7 +288,7 @@ export function createSessionService({
  * @param {{ mount: (ctx: any, id?: string) => Promise<unknown> } | undefined} deps.presets
  * @param {(level: 'info'|'warn'|'error', message: string) => void} deps.log
  */
-function createScopedSetup({ broker, questions, sessionId, presetId, presets, log }) {
+export function createScopedSetup({ broker, questions, sessionId, presetId, presets, log }) {
   return async (/** @type {any} */ agentCtx) => {
     if (presetId && presets && typeof presets.mount === 'function') {
       try {
@@ -311,7 +329,7 @@ function createScopedSetup({ broker, questions, sessionId, presetId, presets, lo
  *
  * @param {any} ctx
  */
-function readPresets(ctx) {
+export function readPresets(ctx) {
   try {
     const service = typeof ctx?.get === 'function' ? ctx.get('agentPresets') : undefined
     if (service && typeof service.mount === 'function') return service

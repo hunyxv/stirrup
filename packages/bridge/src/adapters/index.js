@@ -56,11 +56,12 @@ export function readDshVersion() {
  * @param {object} options
  * @param {(level: 'info'|'warn'|'error', message: string) => void} options.log
  * @param {() => boolean} [options.hasWorkspaceChanges] Live probe: is the change recorder mounted now?
+ * @param {() => boolean} [options.hasFork] Live probe: can a session be forked here?
  */
-export function createAdapterRegistry({ log, hasWorkspaceChanges = () => false }) {
+export function createAdapterRegistry({ log, hasWorkspaceChanges = () => false, hasFork = () => false }) {
   const version = readDshVersion()
 
-  const defaultAdapter = createDsh02Adapter({ version, hasWorkspaceChanges })
+  const defaultAdapter = createDsh02Adapter({ version, hasWorkspaceChanges, hasFork })
 
   /** @type {ReturnType<typeof createDsh02Adapter>[]} */
   const adapters = [defaultAdapter]

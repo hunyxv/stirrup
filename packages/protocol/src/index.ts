@@ -340,6 +340,23 @@ export interface CheckpointRestoreResult {
   /** The forked session that replaces the current one in the panel. */
   sessionId: string
   inheritedEventCount: number
+  /** What happened to each file that had to be rolled back. */
+  files: Array<{ path: string; action: 'written' | 'deleted' | 'failed'; reason?: string }>
+  /** True when the conversation was forked rather than reused. */
+  forked: boolean
+}
+
+export interface CheckpointTurn {
+  turn: number
+  files: number
+  capturedAt: number
+  /** Present when a fork can cut here. */
+  turnEndSeq?: number
+}
+
+export interface CheckpointListResult {
+  sessionId: string
+  turns: CheckpointTurn[]
 }
 
 // ---------------------------------------------------------------------------
@@ -463,6 +480,7 @@ export interface ClientRequests {
   'review/keepHunk': { params: ReviewKeepHunkParams; result: ReviewRevertHunkResult }
   'review/resolve': { params: ReviewAggregateParams; result: ReviewAggregateResult }
   'review/state': { params: SessionRefParams & { turn?: number }; result: ReviewStateResult }
+  'checkpoint/list': { params: SessionRefParams; result: CheckpointListResult }
   'checkpoint/restore': { params: CheckpointRestoreParams; result: CheckpointRestoreResult }
   'context/snapshot': { params: Record<string, never>; result: { context: EditorContext | null } }
   'approval/respond': { params: ApprovalRespondParams; result: Record<string, never> }

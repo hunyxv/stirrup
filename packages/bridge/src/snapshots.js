@@ -130,6 +130,20 @@ export function createSnapshotStore({ dir, log, review }) {
     },
 
     /**
+     * The raw manifest of one turn, or null when it was never captured.
+     *
+     * @param {string} sessionId
+     * @param {number} turn
+     */
+    readManifest(sessionId, turn) {
+      try {
+        return JSON.parse(fs.readFileSync(path.join(turnDir(sessionId, turn), 'manifest.json'), 'utf8'))
+      } catch {
+        return null
+      }
+    },
+
+    /**
      * Turns that have a snapshot, newest first.
      *
      * @param {string} sessionId

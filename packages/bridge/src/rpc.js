@@ -22,7 +22,6 @@ export const ERROR_CODES = {
 const NOT_IMPLEMENTED = new Set([
   'model/list',
   'session/selectModel',
-  'checkpoint/restore',
 ])
 
 /**
@@ -41,6 +40,7 @@ const NOT_IMPLEMENTED = new Set([
  * @property {ReturnType<typeof import('./questions.js').createQuestionBroker>} questions
  * @property {ReturnType<typeof import('./history.js').createHistoryStore>} history
  * @property {ReturnType<typeof import('./snapshots.js').createSnapshotStore>} snapshots
+ * @property {ReturnType<typeof import('./checkpoint.js').createCheckpointService>} checkpoints
  * @property {ReturnType<typeof import('./adapters/index.js').createAdapterRegistry>} adapters
  */
 
@@ -57,6 +57,7 @@ export function createDispatcher({
   questions,
   history,
   snapshots,
+  checkpoints,
   adapters,
 }) {
   /**
@@ -266,6 +267,26 @@ export function createDispatcher({
         return
       }
       reply(resultResponse(id, await review.diff({ sessionId, turn: params?.turn, path: target })))
+      return
+    }
+
+    if (method === 'checkpoint/list') {
+      const sessionId = String(params?.sessionId ?? '')
+      if (!sessionId) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'checkpoint/list requires a sessionId'))
+        return
+      }
+      reply(resultResponse(id, checkpoints.list({ sessionId })))
+      return
+    }
+
+    if (method === 'checkpoint/restore') {
+      const sessionId = String(params?.sessionId ?? '')
+      if (!sessions.isOwned(sessionId)) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'checkpoint/restore requires a session this bridge owns'))
+        return
+      }
+      reply(resultResponse(id, await checkpoints.restore({ sessionId, turn: Number(params?.turn ?? 0) })))
       return
     }
 

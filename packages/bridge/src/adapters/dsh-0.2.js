@@ -19,7 +19,6 @@ import { PROTOCOL_VERSION } from '../const.js'
 const CAPABILITIES = {
   sessions: true,
   cancel: true,
-  fork: false,
   approvals: true,
   questions: true,
   workspaceChanges: false,
@@ -43,10 +42,10 @@ export function matches(version) {
 }
 
 /**
- * @param {{ version: string | null, hasWorkspaceChanges?: () => boolean }} context
+ * @param {{ version: string | null, hasWorkspaceChanges?: () => boolean, hasFork?: () => boolean }} context
  * @returns {import('@stirrup/protocol').Capabilities}
  */
-function capabilitiesFor({ version, hasWorkspaceChanges }) {
+function capabilitiesFor({ version, hasWorkspaceChanges, hasFork }) {
   return {
     ...CAPABILITIES,
     // `dshVersion` is true only when we could actually read it.
@@ -55,11 +54,13 @@ function capabilitiesFor({ version, hasWorkspaceChanges }) {
     // composition actually mounts the recorder.
     // Evaluated per read: the recorder may be provided after we were applied.
     workspaceChanges: Boolean(hasWorkspaceChanges?.()),
+    // Forking needs both the history query and the agent factory.
+    fork: Boolean(hasFork?.()),
   }
 }
 
 /**
- * @param {{ version: string | null, hasWorkspaceChanges?: () => boolean }} context
+ * @param {{ version: string | null, hasWorkspaceChanges?: () => boolean, hasFork?: () => boolean }} context
  */
 export function createDsh02Adapter(context) {
   return {

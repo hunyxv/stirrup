@@ -16,7 +16,9 @@ import { installContextInjection } from './src/context-inject.js'
 import { createDispatcher } from './src/rpc.js'
 import { createHistoryStore } from './src/history.js'
 import { createQuestionBroker } from './src/questions.js'
+import { createCheckpointService } from './src/checkpoint.js'
 import { createSnapshotStore } from './src/snapshots.js'
+import { createScopedSetup, readPresets } from './src/sessions.js'
 import { createReviewService } from './src/review.js'
 import { createSessionService } from './src/sessions.js'
 import fs from 'node:fs'
@@ -39,7 +41,11 @@ export const inject = ['agents']
  * @typedef {object} HostContext
  * @property {(execute: () => (() => void) | void) => void} effect
  * @property {(event: string, listener: (...args: any[]) => any) => (() => void) | void} on
- * @property {{ create: (options: any) => Promise<any>, resume: (options: any) => Promise<any> }} agents
+ * @property {{
+ *   create: (options: any) => Promise<any>,
+ *   resume: (options: any) => Promise<any>,
+ *   createFromData?: (data: any, options: any) => Promise<any>,
+ * }} agents
  * @property {(name: string) => any} [get] Optional-service soft lookup.
  */
 
@@ -63,6 +69,12 @@ export function apply(ctx, config = {}) {
       log: options.log,
       // A probe, not a snapshot: 0.3.0 provides this service after we apply.
       hasWorkspaceChanges: () => Boolean(typeof ctx.get === 'function' ? ctx.get('workspaceChanges') : undefined),
+      hasFork: () =>
+        Boolean(
+          typeof ctx.get === 'function' &&
+            ctx.get('sessionQuery')?.observeSession &&
+            ctx.agents?.createFromData,
+        ),
     })
 
     // The transport needs the dispatcher; the dispatcher needs sessions; sessions
@@ -116,6 +128,23 @@ export function apply(ctx, config = {}) {
       },
     })
 
+    const checkpoints = createCheckpointService({
+      ctx,
+      log: options.log,
+      snapshots,
+      sessions,
+      resolveModel: () => sessions.modelRoute(),
+      setupFor: async (childSessionId) =>
+        createScopedSetup({
+          broker: approvals,
+          questions,
+          sessionId: childSessionId,
+          presetId: options.agentPreset,
+          presets: readPresets(ctx),
+          log: options.log,
+        }),
+    })
+
     const dispatcher = createDispatcher({
       log: options.log,
       getContext: () => ctx,
@@ -126,6 +155,7 @@ export function apply(ctx, config = {}) {
       questions,
       history,
       snapshots,
+      checkpoints,
       adapters,
     })
 
