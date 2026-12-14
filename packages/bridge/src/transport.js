@@ -71,6 +71,11 @@ export function startServer(options) {
   let server = null
   /** @type {Set<import('node:net').Socket>} */
   const sockets = new Set()
+  /** Last frame time per connection; a WeakMap keeps it off the Socket type. */
+  const lastSeen = new WeakMap()
+  /** A client pings every 15s; anything silent for 45s is a dead peer. */
+  const IDLE_MS = 45_000
+  const REAP_MS = 15_000
   let disposed = false
 
   const dispose = () => {
@@ -119,6 +124,7 @@ export function startServer(options) {
       }
 
       socket.on('data', (chunk) => {
+        lastSeen.set(socket, Date.now())
         buffer += chunk
         if (buffer.length > MAX_FRAME_BYTES) {
           log('warn', 'frame exceeded the size limit; closing connection')
@@ -134,6 +140,7 @@ export function startServer(options) {
         }
       })
 
+      lastSeen.set(socket, Date.now())
       socket.on('error', (error) => log('warn', `socket error: ${String(error)}`))
       socket.on('close', () => {
         sockets.delete(socket)
@@ -197,6 +204,22 @@ export function startServer(options) {
 
   /** How many editors are attached right now (approval delegation depends on it). */
   const clientCount = () => sockets.size
+
+  const reaper = setInterval(() => {
+    const now = Date.now()
+    for (const socket of [...sockets]) {
+      if (socket.destroyed) {
+        sockets.delete(socket)
+        continue
+      }
+      if (now - (lastSeen.get(socket) ?? now) > IDLE_MS) {
+        log('warn', 'dropping an idle bridge client (no heartbeat)')
+        sockets.delete(socket)
+        socket.destroy()
+      }
+    }
+  }, REAP_MS)
+  reaper.unref?.()
 
   return { dispose, broadcast, clientCount }
 }

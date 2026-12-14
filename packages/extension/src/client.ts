@@ -24,6 +24,7 @@ export class BridgeClient {
   private buffer = ''
   private nextId = 1
   private readonly pending = new Map<number, Pending>()
+  private heartbeat: ReturnType<typeof setInterval> | undefined
 
   capabilities: Capabilities | undefined
   serverVersion: string | undefined
@@ -64,6 +65,12 @@ export class BridgeClient {
           .then((result) => {
             this.capabilities = result.capabilities
             this.serverVersion = result.serverInfo.version
+            // The bridge drops clients that stop talking; one ping per 15s
+            // keeps this connection (and only this one) counted as alive.
+            this.heartbeat = setInterval(() => {
+              if (!this.connected) return
+              void this.request('ping', {}).catch(() => {})
+            }, 15_000)
             resolve(result)
           })
           .catch(reject)
@@ -110,6 +117,10 @@ export class BridgeClient {
   }
 
   dispose(): void {
+    if (this.heartbeat) {
+      clearInterval(this.heartbeat)
+      this.heartbeat = undefined
+    }
     this.socket?.destroy()
     this.socket = undefined
     this.buffer = ''
