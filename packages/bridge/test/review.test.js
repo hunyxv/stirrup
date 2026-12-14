@@ -7,7 +7,7 @@ import path from 'node:path'
 import test from 'node:test'
 
 import { apply } from '../index.js'
-import { reconstructBaseline } from '../src/review.js'
+import { applyReverts, reconstructBaseline } from '../src/review.js'
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -477,6 +477,75 @@ test('explicit content still cannot write outside the turn\'s changed files', as
     })
     assert.equal(rejected.result.results[0].restored, false)
     assert.match(rejected.result.results[0].reason, /No changed file matches/)
+  } finally {
+    client.close()
+    bridge.dispose()
+  }
+})
+
+const TWO_HUNK_AFTER = 'line1\nA2\nline3\nline4\nline5\nline6\nline7\nline8\nB9\nline10\n'
+const TWO_HUNK_BASE = 'line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n'
+const TWO_HUNKS = [
+  { oldStart: 1, oldLines: 3, newStart: 1, newLines: 3, lines: [' line1', '-line2', '+A2', ' line3'] },
+  { oldStart: 8, oldLines: 3, newStart: 8, newLines: 3, lines: [' line8', '-line9', '+B9', ' line10'] },
+]
+
+test('applyReverts undoes only the hunks it is told to', () => {
+  assert.equal(applyReverts(TWO_HUNK_AFTER, TWO_HUNKS, new Set([0])), TWO_HUNK_BASE.replace('line9', 'B9'))
+  assert.equal(applyReverts(TWO_HUNK_AFTER, TWO_HUNKS, new Set([1])), TWO_HUNK_BASE.replace('line2', 'A2'))
+  assert.equal(applyReverts(TWO_HUNK_AFTER, TWO_HUNKS, new Set([0, 1])), TWO_HUNK_BASE)
+})
+
+test('review/revertHunk restores one block and leaves the other change intact', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stirrup-review-'))
+  const file = path.join(cwd, 'note.txt')
+  fs.writeFileSync(file, TWO_HUNK_AFTER)
+  const host = createFakeHost({ cwd, recorder: makeRecorder({ cwd, hunks: TWO_HUNKS }) })
+  const bridge = await startBridge(host)
+  const client = new Client(bridge.socketPath)
+  try {
+    await client.handshake()
+    const created = await client.request(2, 'session/create', { cwd, model: { provider: 'p', model: 'm' } })
+    const sessionId = created.result.sessionId
+    await host.emit('session/event', { id: sessionId }, { seq: 9, type: 'workspace/changes', data: { turn: 1 } })
+
+    const first = await client.request(3, 'review/revertHunk', { sessionId, turn: 1, path: 'note.txt', index: 0 })
+    assert.equal(first.result.reverted, true)
+    assert.equal(first.result.remaining, 1)
+    assert.equal(fs.readFileSync(file, 'utf8'), TWO_HUNK_BASE.replace('line9', 'B9'))
+
+    const second = await client.request(4, 'review/revertHunk', { sessionId, turn: 1, path: 'note.txt', index: 1 })
+    assert.equal(second.result.reverted, true)
+    assert.equal(fs.readFileSync(file, 'utf8'), TWO_HUNK_BASE, 'both blocks restored once each')
+  } finally {
+    client.close()
+    bridge.dispose()
+  }
+})
+
+test('review/revertHunk refuses when the guard does not match', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stirrup-review-'))
+  const file = path.join(cwd, 'note.txt')
+  fs.writeFileSync(file, TWO_HUNK_AFTER)
+  const host = createFakeHost({ cwd, recorder: makeRecorder({ cwd, hunks: TWO_HUNKS }) })
+  const bridge = await startBridge(host)
+  const client = new Client(bridge.socketPath)
+  try {
+    await client.handshake()
+    const created = await client.request(2, 'session/create', { cwd, model: { provider: 'p', model: 'm' } })
+    const sessionId = created.result.sessionId
+    await host.emit('session/event', { id: sessionId }, { seq: 9, type: 'workspace/changes', data: { turn: 1 } })
+
+    const refused = await client.request(3, 'review/revertHunk', {
+      sessionId,
+      turn: 1,
+      path: 'note.txt',
+      index: 0,
+      expected: 'deadbeef',
+    })
+    assert.equal(refused.result.reverted, false)
+    assert.match(refused.result.reason, /changed since this comparison/)
+    assert.equal(fs.readFileSync(file, 'utf8'), TWO_HUNK_AFTER, 'nothing written')
   } finally {
     client.close()
     bridge.dispose()

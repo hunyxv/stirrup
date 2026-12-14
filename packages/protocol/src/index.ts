@@ -270,6 +270,25 @@ export interface ReviewRejectParams extends ReviewResolveParams {
   content?: Record<string, string>
 }
 
+/** Revert a single hunk of one file, leaving the rest of that file's changes intact. */
+export interface ReviewRevertHunkParams {
+  sessionId: string
+  /** Omit to use the most recent turn that recorded changes. */
+  turn?: number
+  path: string
+  /** Index into the file's `hunks`, as returned by `review/diff`. */
+  index: number
+  /** Guard: the content hash the editor was displaying. */
+  expected?: string
+}
+
+export interface ReviewRevertHunkResult {
+  reverted: boolean
+  reason?: string
+  /** Remaining hunks that still differ, after this revert. */
+  remaining?: number
+}
+
 export interface ReviewRejectResult {
   results: Array<{ path: string; restored: boolean; reason?: string }>
 }
@@ -403,6 +422,7 @@ export interface ClientRequests {
   'review/diff': { params: ReviewFileParams; result: FileDiff }
   'review/accept': { params: ReviewResolveParams; result: Record<string, never> }
   'review/reject': { params: ReviewRejectParams; result: ReviewRejectResult }
+  'review/revertHunk': { params: ReviewRevertHunkParams; result: ReviewRevertHunkResult }
   'checkpoint/restore': { params: CheckpointRestoreParams; result: CheckpointRestoreResult }
   'context/snapshot': { params: Record<string, never>; result: { context: EditorContext | null } }
   'approval/respond': { params: ApprovalRespondParams; result: Record<string, never> }

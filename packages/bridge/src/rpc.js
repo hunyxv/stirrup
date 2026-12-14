@@ -267,6 +267,33 @@ export function createDispatcher({
       return
     }
 
+    if (method === 'review/revertHunk') {
+      const sessionId = String(params?.sessionId ?? '')
+      const target = String(params?.path ?? '')
+      const index = Number(params?.index ?? -1)
+      if (!sessions.isOwned(sessionId)) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'review/revertHunk requires a session this bridge owns'))
+        return
+      }
+      if (!target || !Number.isInteger(index) || index < 0) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'review/revertHunk requires a path and a hunk index'))
+        return
+      }
+      reply(
+        resultResponse(
+          id,
+          await review.revertHunk({
+            sessionId,
+            turn: params?.turn,
+            path: target,
+            index,
+            expected: params?.expected,
+          }),
+        ),
+      )
+      return
+    }
+
     if (method === 'review/reject') {
       const sessionId = String(params?.sessionId ?? '')
       if (!sessions.isOwned(sessionId)) {

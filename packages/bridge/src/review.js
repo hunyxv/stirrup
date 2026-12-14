@@ -73,6 +73,35 @@ export function reconstructBaseline(afterText, hunks) {
 }
 
 /**
+ * Rebuild a file from its turn-end text, undoing the reverted hunks.
+ *
+ * Reverting one hunk invalidates diff-based reconstruction for the rest, so the
+ * bridge keeps the turn-end text and re-derives the whole file from a set of
+ * decisions instead of patching line by line. Walking hunks backwards keeps
+ * earlier offsets valid.
+ *
+ * @param {string} turnEndText
+ * @param {Array<{ newStart: number, newLines: number, lines: string[] }>} hunks
+ * @param {Set<number>} reverted
+ * @returns {string}
+ */
+export function applyReverts(turnEndText, hunks, reverted) {
+  const lines = turnEndText.split('\n')
+  for (const index of [...reverted].sort((a, b) => b - a)) {
+    const hunk = hunks?.[index]
+    if (!hunk) continue
+    const newSide = (hunk.lines ?? [])
+      .filter((line) => line.startsWith(' ') || line.startsWith('+'))
+      .map((line) => line.slice(1))
+    const oldSide = (hunk.lines ?? [])
+      .filter((line) => line.startsWith(' ') || line.startsWith('-'))
+      .map((line) => line.slice(1))
+    lines.splice(Math.max(0, hunk.newStart - 1), Number(hunk.newLines ?? newSide.length), ...oldSide)
+  }
+  return lines.join('\n')
+}
+
+/**
  * @param {object} deps
  * @param {any} deps.ctx
  * @param {(level: 'info'|'warn'|'error', message: string) => void} deps.log
@@ -80,6 +109,14 @@ export function reconstructBaseline(afterText, hunks) {
 export function createReviewService({ ctx, log }) {
   /** @type {Map<string, Map<number, number>>} sessionId -> turn -> event seq */
   const turns = new Map()
+  /**
+   * Per-file decisions captured the first time a hunk is touched. The turn-end
+   * text is the reference `applyReverts` rebuilds from, and `lastHash` is the
+   * write guard against edits made while reviewing.
+   *
+   * @type {Map<string, { turnEndText: string, hunks: any[], reverted: Set<number>, lastHash: string }>}
+   */
+  const working = new Map()
 
   /**
    * The announcement event's seq is the key every review lookup needs.
@@ -106,6 +143,7 @@ export function createReviewService({ ctx, log }) {
 
   function reset() {
     turns.clear()
+    working.clear()
   }
 
   /**
@@ -243,11 +281,63 @@ export function createReviewService({ ctx, log }) {
     return { results }
   }
 
-  /** @type {{ remember: any, forget: any, reset: any, summary: any, diff: any, reject: any }} */
+  /**
+   * Revert exactly one hunk, leaving the file's other changes untouched.
+   *
+   * @param {{ sessionId: string, turn?: number, path: string, index: number, expected?: string }} params
+   */
+  async function revertHunk({ sessionId, turn, path: target, index, expected }) {
+    const resolved = resolveFile(sessionId, turn, target)
+    const key = `${sessionId}::${turn ?? 'latest'}::${resolved.file.path}`
+    let state = working.get(key)
+
+    if (!state) {
+      // First touch: the file still equals its turn-end content, so this is the
+      // only moment the whole-file picture can be derived from hunks at all.
+      const diff = await service.diff({ sessionId, turn, path: target })
+      if (diff.kind !== 'text') return { reverted: false, reason: `no line comparison (${diff.kind})` }
+      if (diff.baseline === null) {
+        return { reverted: false, reason: 'the turn-start text could not be verified against the file on disk' }
+      }
+      if (expected !== undefined && expected !== diff.currentHash) {
+        return { reverted: false, reason: 'the file changed since this comparison was taken; refusing to overwrite it' }
+      }
+
+      state = {
+        turnEndText: readText(resolved.absolute) ?? '',
+        hunks: diff.hunks ?? [],
+        reverted: new Set(),
+        lastHash: diff.currentHash,
+      }
+      working.set(key, state)
+    } else {
+      // Later reverts can no longer be re-derived from hunks: the file already
+      // diverges from its turn-end text. Guard against anyone else writing it.
+      const onDisk = contentHash(readText(resolved.absolute))
+      if (onDisk !== state.lastHash) {
+        return {
+          reverted: false,
+          reason: 'the file changed since this block was reverted; refusing to overwrite it',
+        }
+      }
+    }
+
+    if (!state.hunks[index]) return { reverted: false, reason: `no hunk at index ${index}` }
+
+    state.reverted.add(Number(index))
+    const next = applyReverts(state.turnEndText, state.hunks, state.reverted)
+    fs.writeFileSync(resolved.absolute, next, 'utf8')
+    state.lastHash = contentHash(next)
+
+    return { reverted: true, remaining: state.hunks.length - state.reverted.size }
+  }
+
+  /** @type {{ remember: any, forget: any, reset: any, summary: any, diff: any, reject: any, revertHunk: any }} */
   const service = {
     remember,
     forget,
     reset,
+    revertHunk,
     reject,
 
     /**
