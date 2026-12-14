@@ -34,12 +34,20 @@ export interface FileReview {
 export class ReviewUI implements vscode.Disposable {
   private readonly files = new Map<string, FileReview>()
   private readonly changed = new vscode.EventEmitter<void>()
+  private readonly documentChanged = new vscode.EventEmitter<string>()
   private readonly addedLine: vscode.TextEditorDecorationType
   private readonly removedLine: vscode.TextEditorDecorationType
   private readonly disposables: vscode.Disposable[] = []
 
   /** Fires when the lens set changed, so VS Code re-asks for CodeLenses. */
   readonly onDidChangeCodeLenses = this.changed.event
+
+  /**
+   * Fires when a decorated document's content changed. The caller re-checks the
+   * bridge, which is the only thing that knows whether the blocks still apply
+   * (an external `git checkout .` makes them meaningless).
+   */
+  readonly onDidChangeDocument = this.documentChanged.event
 
   constructor(private readonly log: (line: string) => void) {
     this.addedLine = vscode.window.createTextEditorDecorationType({
@@ -58,11 +66,12 @@ export class ReviewUI implements vscode.Disposable {
     this.disposables.push(
       vscode.window.onDidChangeVisibleTextEditors(() => this.paint()),
       vscode.workspace.onDidChangeTextDocument((event) => {
-        // The buffer no longer matches what we measured; drop the block UI
-        // rather than point at the wrong lines.
-        if (this.files.has(event.document.uri.fsPath)) {
-          this.log(`review UI invalidated by an edit to ${event.document.uri.fsPath}`)
-        }
+        if (event.contentChanges.length === 0) return
+        const path = event.document.uri.fsPath
+        if (!this.files.has(path)) return
+        // Do not guess: ask the bridge whether the blocks still describe the
+        // file. An external `git checkout .` changes the buffer here too.
+        this.documentChanged.fire(path)
       }),
     )
   }
@@ -83,6 +92,13 @@ export class ReviewUI implements vscode.Disposable {
   /** Absolute paths of every file this turn touched. */
   absolutePaths(): string[] {
     return [...this.files.keys()]
+  }
+
+  /** Forget one document's review state and repaint. */
+  forget(absolute: string): void {
+    if (!this.files.delete(absolute)) return
+    this.changed.fire()
+    this.paint()
   }
 
   clear(): void {
@@ -178,5 +194,6 @@ export class ReviewUI implements vscode.Disposable {
     this.addedLine.dispose()
     this.removedLine.dispose()
     this.changed.dispose()
+    this.documentChanged.dispose()
   }
 }

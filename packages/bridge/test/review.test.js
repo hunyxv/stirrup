@@ -639,3 +639,29 @@ test('omitting the turn addresses the same state as naming it', async () => {
     assert.deepEqual(diff.result.hunks.map((hunk) => hunk.state), ['kept', 'pending'])
   })
 })
+
+test('an outside edit makes the cached comparison report exact=false', async () => {
+  await withTwoHunkBridge(async ({ client, sessionId, file }) => {
+    // Establish decisions, which puts the file under the working state.
+    await client.request(3, 'review/keepHunk', { sessionId, turn: 1, path: 'note.txt', index: 0 })
+    const clean = await client.request(4, 'review/diff', { sessionId, turn: 1, path: 'note.txt' })
+    assert.equal(clean.result.exact, true)
+
+    // Someone reverts the file outside the agent, e.g. `git checkout .`
+    fs.writeFileSync(file, TWO_HUNK_BASE)
+    const drifted = await client.request(5, 'review/diff', { sessionId, turn: 1, path: 'note.txt' })
+    assert.equal(drifted.result.exact, false, 'the editor must be able to notice the drift')
+  })
+})
+
+test('after a revert, an outside edit is still detected', async () => {
+  await withTwoHunkBridge(async ({ client, sessionId, file }) => {
+    await client.request(3, 'review/revertHunk', { sessionId, turn: 1, path: 'note.txt', index: 0 })
+    const consistent = await client.request(4, 'review/diff', { sessionId, turn: 1, path: 'note.txt' })
+    assert.equal(consistent.result.exact, true, 'our own write matches what the decisions imply')
+
+    fs.writeFileSync(file, TWO_HUNK_AFTER)
+    const drifted = await client.request(5, 'review/diff', { sessionId, turn: 1, path: 'note.txt' })
+    assert.equal(drifted.result.exact, false)
+  })
+})

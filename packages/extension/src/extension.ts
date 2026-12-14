@@ -107,6 +107,19 @@ export function activate(context: vscode.ExtensionContext): void {
 
   baselineProvider = new BaselineProvider(() => client, (line) => output?.appendLine(line))
   reviewUi = new ReviewUI((line) => output?.appendLine(line))
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined
+  context.subscriptions.push(
+    reviewUi.onDidChangeDocument(() => {
+      if (refreshTimer) clearTimeout(refreshTimer)
+      // Wait for the editor to settle (a save, an external reload, our own write)
+      // before asking the bridge whether the blocks still apply.
+      refreshTimer = setTimeout(() => {
+        refreshTimer = undefined
+        void syncReviewUi()
+      }, 200)
+    }),
+    { dispose: () => refreshTimer && clearTimeout(refreshTimer) },
+  )
   reviewStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 90)
   reviewStatus.command = 'stirrup.focusFirstHunk'
 
@@ -709,6 +722,14 @@ async function syncReviewUi(): Promise<void> {
     for (const file of summary.files ?? []) {
       const diff = await client.request('review/diff', { sessionId, turn: summary.turn, path: file.path })
       if (diff.kind !== 'text') continue
+      // `exact: false` means the recorded blocks no longer describe the file on
+      // disk (git checkout, a tool outside the agent, a failed reconstruction).
+      // Decorating it would point at the wrong lines, so drop it instead.
+      if (diff.exact === false) {
+        reviewUi?.forget(diff.absolute)
+        output?.appendLine(`review UI cleared for ${diff.display}: the file changed on disk`)
+        continue
+      }
 
       let delta = 0
       const hunks = (diff.hunks ?? []).map((hunk, position) => {

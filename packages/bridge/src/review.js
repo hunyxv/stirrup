@@ -531,6 +531,15 @@ export function createReviewService({ ctx, log, broadcast }) {
         const resolved = resolveFile(sessionId, turn, target)
         const absolute = resolved.absolute
         const current = readText(absolute)
+        // What the disk *should* hold given the decisions so far. Comparing
+        // against it is how an outside edit (a `git checkout .`, another tool)
+        // becomes visible — the cache alone would happily keep decorating.
+        const revertedIndexes = new Set(
+          [...known.decisions.entries()].filter(([, value]) => value === 'reverted').map(([key]) => key),
+        )
+        const expectedText =
+          revertedIndexes.size === 0 ? known.turnEndText : applyReverts(known.turnEndText, known.hunks, revertedIndexes)
+        const exact = contentHash(expectedText) === contentHash(current)
         return {
           path: String(resolved.file.path),
           display: String(resolved.file.display ?? resolved.file.path),
@@ -547,7 +556,7 @@ export function createReviewService({ ctx, log, broadcast }) {
             state: known.decisions.get(index) ?? 'pending',
           })),
           coarse: false,
-          exact: true,
+          exact,
         }
       }
 
