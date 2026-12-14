@@ -54,7 +54,8 @@ export function apply(ctx, config = {}) {
     const review = createReviewService({ ctx, log: options.log })
     const adapters = createAdapterRegistry({
       log: options.log,
-      hasWorkspaceChanges: Boolean(typeof ctx.get === 'function' ? ctx.get('workspaceChanges') : undefined),
+      // A probe, not a snapshot: 0.3.0 provides this service after we apply.
+      hasWorkspaceChanges: () => Boolean(typeof ctx.get === 'function' ? ctx.get('workspaceChanges') : undefined),
     })
 
     // The transport needs the dispatcher; the dispatcher needs sessions; sessions
