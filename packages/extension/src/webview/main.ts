@@ -80,6 +80,17 @@ const dotElement = document.getElementById('dot') as HTMLSpanElement
 const detailElement = document.getElementById('detail') as HTMLSpanElement
 const inputElement = document.getElementById('input') as HTMLTextAreaElement
 
+logElement.addEventListener('scroll', () => {
+  const distance = logElement.scrollHeight - logElement.scrollTop - logElement.clientHeight
+  pinnedToEnd = distance < 48
+})
+
+// Switching away from the view and back re-lays out the flex column. If the
+// reader was at the newest entry, keep them there rather than stranding them.
+new ResizeObserver(() => {
+  if (pinnedToEnd) scrollToEnd()
+}).observe(logElement)
+
 window.addEventListener('message', (event: MessageEvent) => {
   const message = event.data as
     | { type: 'state'; state: { status: string; detail: string } }
@@ -128,8 +139,12 @@ window.addEventListener('message', (event: MessageEvent) => {
   }
 })
 
+/** Whether the view is pinned to the newest entry. */
+let pinnedToEnd = true
+
 function scrollToEnd(): void {
   logElement.scrollTop = logElement.scrollHeight
+  pinnedToEnd = true
 }
 
 function addEntry(entry: Entry): void {

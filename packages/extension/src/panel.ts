@@ -240,6 +240,9 @@ export class AgentPanel implements vscode.WebviewViewProvider {
     color: var(--vscode-foreground);
     background: transparent;
     display: flex; flex-direction: column; height: 100vh; box-sizing: border-box; gap: 8px;
+    /* The body owns the viewport; only #log scrolls. Without this a tall
+       transcript produces a second, competing scrollbar on the body. */
+    overflow: hidden;
   }
   #status { display: flex; align-items: center; gap: 6px; font-size: 11px; opacity: .85; }
   #dot { width: 8px; height: 8px; border-radius: 50%; background: #888; flex: none; }
@@ -247,7 +250,11 @@ export class AgentPanel implements vscode.WebviewViewProvider {
   #dot.connecting { background: #d29922; }
   #dot.error { background: #f85149; }
   #detail { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #log { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 2px; }
+  #log { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 2px; }
+  /* A column flex container shrinks its children by default, and a shrunken row
+     clips its content while scrollHeight keeps the compressed height: the
+     transcript then cannot be scrolled to its end. Rows must keep their size. */
+  #log > * { flex: 0 0 auto; }
   .row { line-height: 1.5; word-break: break-word; }
   .row.user { opacity: .8; font-family: var(--vscode-editor-font-family, monospace); font-size: 11px; }
   .row.info { opacity: .7; font-size: 11px; }
