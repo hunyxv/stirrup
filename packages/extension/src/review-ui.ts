@@ -177,11 +177,16 @@ export class ReviewUI implements vscode.Disposable {
       const added: vscode.DecorationOptions[] = []
       const removed: vscode.DecorationOptions[] = []
       for (const hunk of file.hunks) {
-        if (hunk.state === 'reverted') continue
+        // Highlighting is the "needs a decision" signal: once a block is kept
+        // or reverted it stops being painted, and only its CodeLens records the
+        // outcome. A reverted block's lines are gone from the buffer anyway.
+        if (hunk.state !== 'pending') continue
         const start = Math.max(0, Math.min(hunk.startLine, editor.document.lineCount - 1))
         const end = Math.max(start, Math.min(hunk.endLine, editor.document.lineCount - 1))
         const range = new vscode.Range(start, 0, end, 0)
-        const target = hunk.removed > 0 ? removed : added
+        // A block that adds lines shows the inserted tint; only a pure deletion
+        // (nothing added) gets the removed tint, since its lines are gone.
+        const target = hunk.added > 0 ? added : removed
         target.push({ range, hoverMessage: new vscode.MarkdownString(`**Stirrup** +${hunk.added} −${hunk.removed}`) })
       }
       editor.setDecorations(this.addedLine, added)
