@@ -68,7 +68,7 @@ M0 ~ M3 全部完成，M4（发布）进行中。
 | 组件 | 要求 |
 |---|---|
 | DeepSeek Harness | `>=0.2.2-rc.5 <0.4.0`（已在 **0.3.0-rc.1** 上验证） |
-| VS Code | `^1.85.0` |
+| VS Code | `^1.96.0`（见 `packages/extension/package.json` 的 `engines.vscode`） |
 | 平台 | macOS / Linux（UDS）。Windows 需 Named Pipe，尚未实现 |
 
 能力按握手协商，**扩展必须按 `capabilities` 渲染**，不假设：
