@@ -21,6 +21,18 @@ let latestTurn = 0
 const reviewHashes = new Map<string, string>()
 /** Review state is per (turn, file): the same path can appear in several turns. */
 const reviewKey = (turn: number, path: string) => `${turn}::${path}`
+/** Turns whose change card has already been posted; guards against double render. */
+const renderedTurns = new Set<number>()
+/**
+ * Highest session event seq already rendered, per session.
+ *
+ * Notifications are delivered at-least-once in practice (a second socket, a
+ * re-entrant refresh, a replayed frame). Every `session/event` carries a
+ * monotonic seq, so the client can make rendering exactly-once.
+ */
+const highestSeq = new Map<string, number>()
+/** Last agent status rendered, per session; statuses carry no seq. */
+const lastStatus = new Map<string, string>()
 /**
  * path -> the baseline text we displayed. Kept so rejecting stays possible
  * after the file diverges, where hunks alone can no longer reconstruct it.
@@ -53,12 +65,20 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }
     if (method === 'agent/status') {
-      const status = String((params as { status?: string })?.status ?? '')
+      const statusParams = params as { sessionId?: string; status?: string }
+      const key = String(statusParams?.sessionId ?? 'default')
+      const status = String(statusParams?.status ?? '')
+      if (lastStatus.get(key) === status) {
+        output?.appendLine(`dedupe: dropped repeated agent/status ${status}`)
+        return
+      }
+      lastStatus.set(key, status)
       panel?.append('info', `agent ${status}`)
     }
   })
 
   baselineProvider = new BaselineProvider(() => client, (line) => output?.appendLine(line))
+  output.appendLine(`stirrup activated (extension ${String(context.extension.packageJSON.version)})`)
 
   context.subscriptions.push(
     vscode.workspace.registerTextDocumentContentProvider(BASELINE_SCHEME, baselineProvider),
@@ -82,6 +102,9 @@ export function deactivate(): void {
   latestTurn = 0
   reviewHashes.clear()
   reviewBaselines.clear()
+  renderedTurns.clear()
+  highestSeq.clear()
+  lastStatus.clear()
   inFlightTools.clear()
   baselineProvider?.invalidate()
   client?.dispose()
@@ -100,6 +123,9 @@ async function connect(context: vscode.ExtensionContext): Promise<void> {
   latestTurn = 0
   reviewHashes.clear()
   reviewBaselines.clear()
+  renderedTurns.clear()
+  highestSeq.clear()
+  lastStatus.clear()
   inFlightTools.clear()
   baselineProvider?.invalidate()
 
@@ -110,6 +136,7 @@ async function connect(context: vscode.ExtensionContext): Promise<void> {
       )
     }
 
+    output?.appendLine('connect: opening bridge socket')
     const result = await client.connect(
       socketPath,
       { name: 'vscode', version: String(context.extension.packageJSON.version ?? '0.0.0') },
@@ -339,10 +366,22 @@ async function ensureSession(context: vscode.ExtensionContext): Promise<string> 
  * `TRANSPORT` has to say so instead of silently ending.
  */
 function renderSessionEvent(params: unknown): void {
-  const event = params as { type?: string; data?: Record<string, any> } | undefined
+  const event = params as { sessionId?: string; seq?: number; type?: string; data?: Record<string, any> } | undefined
   const type = String(event?.type ?? '')
   const data = event?.data ?? {}
   if (!type) return
+
+  // Exactly-once rendering: a seq we have already passed is a duplicate.
+  const sessionKey = String(event?.sessionId ?? 'default')
+  const seq = Number(event?.seq ?? NaN)
+  if (Number.isFinite(seq)) {
+    const previous = highestSeq.get(sessionKey) ?? -1
+    if (seq <= previous) {
+      output?.appendLine(`dedupe: dropped session/event seq=${seq} (last=${previous})`)
+      return
+    }
+    highestSeq.set(sessionKey, seq)
+  }
 
   if (type === 'turn/start') {
     turnRunning = true
@@ -442,17 +481,30 @@ async function refreshReview(): Promise<void> {
     latestTurn = summary.turn
     // New turn ⇒ any cached baseline is stale.
     baselineProvider?.invalidate()
-    if (summary.total > 0) {
-      panel?.changes({
-        turn: summary.turn,
-        total: summary.total,
-        added: summary.added,
-        deleted: summary.deleted,
-        files: summary.files,
-      })
-    } else {
-      output?.appendLine(`turn ${summary.turn}: no file changes`)
+
+    if (summary.total === 0) {
+      output?.appendLine(`review: turn ${summary.turn} changed nothing`)
+      return
     }
+    if (renderedTurns.has(summary.turn)) {
+      // Same turn observed twice (duplicate notification or re-entrant refresh):
+      // posting a second card would be pure noise.
+      output?.appendLine(`review: turn ${summary.turn} already rendered; skipping duplicate card`)
+      return
+    }
+
+    renderedTurns.add(summary.turn)
+    output?.appendLine(
+      `review: card for turn ${summary.turn} — ${summary.total} file(s) ` +
+        `[${summary.files.map((file) => file.display).join(', ')}]`,
+    )
+    panel?.changes({
+      turn: summary.turn,
+      total: summary.total,
+      added: summary.added,
+      deleted: summary.deleted,
+      files: summary.files,
+    })
   } catch (error) {
     output?.appendLine(`review/summary failed: ${error instanceof Error ? error.message : String(error)}`)
   }

@@ -175,7 +175,8 @@ for (const [type, count] of Object.entries(counts).sort((a, b) => b[1] - a[1])) 
 if (options.dumpAll) {
   say('\n--- every event (raw, truncated) ---')
   for (const [index, event] of events.entries()) {
-    say(`${index} ${event.params?.type} → ${JSON.stringify(event.params?.data).slice(0, 700)}`)
+    const payload = JSON.stringify(event.params?.data ?? null) ?? 'null'
+    say(`${index} ${event.params?.type} → ${payload.slice(0, 700)}`)
   }
 }
 
