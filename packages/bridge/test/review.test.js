@@ -976,3 +976,30 @@ test('resuming mid-attempt returns the streamed text and its next index', async 
     bridge.dispose()
   }
 })
+
+test('sessions can be renamed and deleted over the bridge', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stirrup-review-'))
+  const host = createFakeHost({ cwd, recorder: makeRecorder({ cwd, hunks: HUNKS }) })
+  const bridge = await startBridge(host)
+  const client = new Client(bridge.socketPath)
+  try {
+    await client.handshake()
+    const created = await client.request(2, 'session/create', { cwd, model: { provider: 'p', model: 'm' } })
+    const sessionId = created.result.sessionId
+
+    const renamed = await client.request(3, 'session/rename', { sessionId, title: '重构 bridge' })
+    assert.ok(renamed.result, 'rename succeeds')
+    const listed = await client.request(4, 'session/list', {})
+    assert.equal(listed.result.sessions.find((session) => session.sessionId === sessionId).title, '重构 bridge')
+
+    const deleted = await client.request(5, 'session/delete', { sessionId })
+    assert.ok(deleted.result, 'delete succeeds')
+    const after = await client.request(6, 'session/list', {})
+    assert.ok(!after.result.sessions.some((session) => session.sessionId === sessionId), 'deleted session is gone from the list')
+    const prompt = await client.request(7, 'session/prompt', { sessionId, content: [{ type: 'text', text: 'hi' }] })
+    assert.ok(prompt.error, 'a deleted session is no longer owned')
+  } finally {
+    client.close()
+    bridge.dispose()
+  }
+})

@@ -14,6 +14,8 @@ type EntryKind =
   | 'info'
   | 'error'
   | 'assistant'
+  | 'thinking'
+  | 'retry'
   | 'tool'
   | 'approval'
   | 'question'
@@ -148,6 +150,9 @@ const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as co
 const pendingImages: PendingImage[] = []
 const attachmentsElement = document.getElementById('attachments') as HTMLDivElement
 const composerElement = document.getElementById('composer') as HTMLDivElement
+const mentionPopup = document.createElement('div')
+mentionPopup.id = 'mention-popup'
+composerElement.appendChild(mentionPopup)
 
 function renderAttachments(): void {
   attachmentsElement.replaceChildren()
@@ -274,6 +279,8 @@ window.addEventListener('message', (event: MessageEvent) => {
     | { type: 'streamSet'; id: string; text: string }
     | { type: 'streamEnd'; id?: string }
     | { type: 'running'; running: boolean }
+    | { type: 'retry-offer' }
+    | { type: 'mentionResults'; requestId: string; items: Array<{ path: string; name: string }> }
     | { type: 'tool'; callId: string; status: 'ok' | 'error'; result?: string }
     | { type: 'approval-resolved'; requestId: string; outcome: string }
     | { type: 'question-resolved'; requestId: string; outcome: 'answered' | 'cancelled' }
@@ -302,6 +309,14 @@ window.addEventListener('message', (event: MessageEvent) => {
   }
   if (message.type === 'stream') {
     onStreamDelta(message.id, message.text)
+    return
+  }
+  if (message.type === 'retry-offer') {
+    addEntry({ kind: 'retry' })
+    return
+  }
+  if (message.type === 'mentionResults') {
+    onMentionResults(message.requestId, message.items)
     return
   }
   if (message.type === 'streamSet') {
@@ -339,6 +354,92 @@ window.addEventListener('message', (event: MessageEvent) => {
   }
 })
 
+const CODE_KEYWORDS = new Set([
+  'if','else','elif','for','while','return','function','fn','func','const','let','var','class','import','from','export',
+  'default','new','await','async','try','catch','finally','throw','switch','case','break','continue','def','lambda',
+  'None','True','False','package','type','struct','interface','map','range','go','defer','chan','select','nil','true',
+  'false','null','undefined','this','self','pub','use','mod','match','impl','trait','static','void','int','string',
+  'bool','float','number','boolean','public','private','protected','extends','implements','in','of','is','not','and',
+  'or','with','as','pass','yield','raise','except','assert','del','global','nonlocal','echo','then','fi','done','do',
+])
+
+function escapeHtml(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+/** A deliberately small lexer: comments, strings, numbers, keywords. */
+function highlightCode(source: string, _language: string): string {
+  const pattern = /(\/\/[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(\b\d[\d._]*(?:[eE][+-]?\d+)?\b)|([A-Za-z_$][\w$]*)/g
+  let out = ''
+  let last = 0
+  let match: RegExpExecArray | null
+  while ((match = pattern.exec(source)) !== null) {
+    out += escapeHtml(source.slice(last, match.index))
+    if (match[1] !== undefined) out += `<span class="tok-com">${escapeHtml(match[1])}</span>`
+    else if (match[2] !== undefined) out += `<span class="tok-str">${escapeHtml(match[2])}</span>`
+    else if (match[3] !== undefined) out += `<span class="tok-num">${escapeHtml(match[3])}</span>`
+    else if (match[4] !== undefined) {
+      out += CODE_KEYWORDS.has(match[4]) ? `<span class="tok-kw">${escapeHtml(match[4])}</span>` : escapeHtml(match[4])
+    }
+    last = match.index + match[0].length
+  }
+  return out + escapeHtml(source.slice(last))
+}
+
+function enhanceCodeBlocks(root: HTMLElement): void {
+  for (const pre of Array.from(root.querySelectorAll('pre'))) {
+    const code = pre.querySelector('code')
+    if (!code) continue
+    const raw = code.textContent ?? ''
+    const langClass = Array.from(code.classList).find((name) => name.startsWith('language-'))
+    const language = langClass ? langClass.slice('language-'.length) : ''
+    const wrapper = document.createElement('div')
+    wrapper.className = 'code-block'
+    const toolbar = document.createElement('div')
+    toolbar.className = 'code-toolbar'
+    const label = document.createElement('span')
+    label.className = 'lang'
+    label.textContent = language || 'code'
+    const copy = document.createElement('button')
+    copy.textContent = '复制'
+    copy.addEventListener('click', () => {
+      void navigator.clipboard?.writeText(raw)
+      copy.textContent = '✓ 已复制'
+      setTimeout(() => { copy.textContent = '复制' }, 1200)
+    })
+    const insert = document.createElement('button')
+    insert.textContent = '插入编辑器'
+    insert.title = '插入到活动编辑器光标处（有选区则替换选区）'
+    insert.addEventListener('click', () => api.postMessage({ type: 'insertCode', code: raw, language }))
+    toolbar.append(label, copy, insert)
+    pre.replaceWith(wrapper)
+    wrapper.append(toolbar, pre)
+    code.innerHTML = highlightCode(raw, language)
+  }
+}
+
+function renderMarkdown(text: string): HTMLElement {
+  const body = document.createElement('div')
+  body.className = 'markdown'
+  // Model output is untrusted: render, then sanitize.
+  body.innerHTML = DOMPurify.sanitize(marked.parse(text, { async: false }) as string, {
+    USE_PROFILES: { html: true },
+    FORBID_TAGS: ['style', 'form', 'input', 'button', 'iframe', 'object', 'embed'],
+    FORBID_ATTR: ['style', 'srcset'],
+  })
+  // Keep links inert: clicking must not navigate the webview away.
+  for (const anchor of body.querySelectorAll('a')) {
+    anchor.setAttribute('title', anchor.getAttribute('href') ?? '')
+    anchor.setAttribute('href', '#')
+    anchor.addEventListener('click', (click: MouseEvent) => {
+      click.preventDefault()
+      logLink((anchor as HTMLAnchorElement).title)
+    })
+  }
+  enhanceCodeBlocks(body)
+  return body
+}
+
 /** Whether the view is pinned to the newest entry. */
 let pinnedToEnd = true
 
@@ -357,24 +458,32 @@ function addEntry(entry: Entry): void {
       break
     }
     case 'assistant': {
-      const body = document.createElement('div')
-      body.className = 'markdown'
-      // Model output is untrusted: render, then sanitize.
-      body.innerHTML = DOMPurify.sanitize(marked.parse(entry.text ?? '', { async: false }) as string, {
-        USE_PROFILES: { html: true },
-        FORBID_TAGS: ['style', 'form', 'input', 'button', 'iframe', 'object', 'embed'],
-        FORBID_ATTR: ['style', 'srcset'],
+      row.appendChild(renderMarkdown(entry.text ?? ''))
+      break
+    }
+    case 'thinking': {
+      const details = document.createElement('details')
+      details.className = 'thinking'
+      const summary = document.createElement('summary')
+      summary.textContent = '思考过程'
+      details.appendChild(summary)
+      details.appendChild(renderMarkdown(entry.text ?? ''))
+      row.appendChild(details)
+      break
+    }
+    case 'retry': {
+      const wrap = document.createElement('div')
+      wrap.className = 'retry-row'
+      const label = document.createElement('span')
+      label.textContent = '上一轮失败'
+      const button = document.createElement('button')
+      button.textContent = '↻ 重试'
+      button.addEventListener('click', () => {
+        wrap.replaceChildren(document.createTextNode('已请求重试…'))
+        api.postMessage({ type: 'retry' })
       })
-      // Keep links inert: clicking must not navigate the webview away.
-      for (const anchor of body.querySelectorAll('a')) {
-        anchor.setAttribute('title', anchor.getAttribute('href') ?? '')
-        anchor.setAttribute('href', '#')
-        anchor.addEventListener('click', (click: MouseEvent) => {
-          click.preventDefault()
-          logLink((anchor as HTMLAnchorElement).title)
-        })
-      }
-      row.appendChild(body)
+      wrap.append(label, button)
+      row.appendChild(wrap)
       break
     }
     case 'tool': {
@@ -451,29 +560,64 @@ function buildSessionsCard(entry: SessionsEntry | undefined): HTMLElement {
   card.className = 'sessions-card'
   const title = document.createElement('div')
   title.className = 'sessions-title'
-  title.textContent = 'Recent sessions — click one to continue'
+  title.textContent = '会话 — 点击切换 · ✎ 重命名 · 🗑 删除'
   card.appendChild(title)
 
-  for (const session of entry?.sessions ?? []) {
-    const row = document.createElement('button')
-    row.className = 'session-row'
-    row.title = session.cwd || session.sessionId
+  const search = document.createElement('input')
+  search.className = 'sessions-search'
+  search.placeholder = '搜索标题或路径…'
+  card.appendChild(search)
 
-    const name = document.createElement('span')
-    name.className = 'session-title'
-    name.textContent = session.title
+  const list = document.createElement('div')
+  card.appendChild(list)
 
-    const meta = document.createElement('span')
-    meta.className = 'session-meta'
-    const when = session.updatedAt ? new Date(session.updatedAt).toLocaleString() : ''
-    meta.textContent = [session.turns ? `${session.turns} turns` : '', when].filter(Boolean).join(' · ')
+  const render = (): void => {
+    list.replaceChildren()
+    const filter = search.value.trim().toLowerCase()
+    for (const session of entry?.sessions ?? []) {
+      const haystack = `${session.title} ${session.cwd}`.toLowerCase()
+      if (filter && !haystack.includes(filter)) continue
+      const row = document.createElement('div')
+      row.className = 'session-row'
+      row.tabIndex = 0
+      row.title = session.cwd || session.sessionId
 
-    row.append(name, meta)
-    row.addEventListener('click', () => {
-      api.postMessage({ type: 'resumeSession', sessionId: session.sessionId })
-    })
-    card.appendChild(row)
+      const name = document.createElement('span')
+      name.className = 'session-title'
+      name.textContent = session.title
+
+      const meta = document.createElement('span')
+      meta.className = 'session-meta'
+      const when = session.updatedAt ? new Date(session.updatedAt).toLocaleString() : ''
+      meta.textContent = [session.turns ? `${session.turns} 轮` : '', when, session.live ? '● 活动' : ''].filter(Boolean).join(' · ')
+
+      const actions = document.createElement('span')
+      actions.className = 'session-actions'
+      const rename = document.createElement('button')
+      rename.textContent = '✎'
+      rename.title = '重命名'
+      rename.addEventListener('click', (event) => {
+        event.stopPropagation()
+        api.postMessage({ type: 'renameSession', sessionId: session.sessionId })
+      })
+      const remove = document.createElement('button')
+      remove.textContent = '🗑'
+      remove.title = '删除'
+      remove.addEventListener('click', (event) => {
+        event.stopPropagation()
+        api.postMessage({ type: 'deleteSession', sessionId: session.sessionId })
+      })
+      actions.append(rename, remove)
+
+      row.append(name, meta, actions)
+      row.addEventListener('click', () => {
+        api.postMessage({ type: 'resumeSession', sessionId: session.sessionId })
+      })
+      list.appendChild(row)
+    }
   }
+  search.addEventListener('input', render)
+  render()
   return card
 }
 
@@ -747,6 +891,14 @@ function buildApprovalCard(entry: Entry): HTMLElement {
     answer(entry.requestId ?? '', 'allowed-once')
   })
 
+  const allowSession = document.createElement('button')
+  allowSession.className = 'secondary'
+  allowSession.textContent = '本会话总是允许'
+  allowSession.title = '这个工具在本会话后续的审批不再询问'
+  allowSession.addEventListener('click', () => {
+    answer(entry.requestId ?? '', 'allow-session')
+  })
+
   const deny = document.createElement('button')
   deny.className = 'secondary'
   deny.textContent = 'Reject'
@@ -754,12 +906,12 @@ function buildApprovalCard(entry: Entry): HTMLElement {
     answer(entry.requestId ?? '', 'rejected')
   })
 
-  actions.append(allow, deny)
+  actions.append(allow, allowSession, deny)
   card.appendChild(actions)
   return card
 }
 
-function answer(requestId: string, outcome: 'allowed-once' | 'rejected' | 'cancelled'): void {
+function answer(requestId: string, outcome: 'allowed-once' | 'rejected' | 'cancelled' | 'allow-session'): void {
   // Optimistically lock the card: a double click must not send two decisions.
   finalizeApproval(requestId, outcome)
   api.postMessage({ type: 'approval', requestId, outcome })
@@ -774,7 +926,13 @@ function finalizeApproval(requestId: string, outcome: string): void {
   const resolved = document.createElement('div')
   resolved.className = 'resolved'
   resolved.textContent =
-    outcome === 'allowed-once' ? '✓ allowed once' : outcome === 'rejected' ? '✗ rejected' : `— ${outcome}`
+    outcome === 'allowed-once'
+      ? '✓ allowed once'
+      : outcome === 'allow-session'
+        ? '✓ 本会话始终允许'
+        : outcome === 'rejected'
+          ? '✗ rejected'
+          : `— ${outcome}`
   card.appendChild(resolved)
   scrollToEnd()
 }
@@ -895,9 +1053,131 @@ document.getElementById('doctor')?.addEventListener('click', () => {
   api.postMessage({ type: 'doctor' })
 })
 
+interface MentionItem {
+  path: string
+  name: string
+}
+let mentionItems: MentionItem[] = []
+let mentionActive = 0
+let mentionRequestId = 0
+let mentionStart = -1
+let mentionTimer: number | undefined
+
+function mentionToken(): { start: number; query: string } | null {
+  const caret = inputElement.selectionStart ?? 0
+  const before = inputElement.value.slice(0, caret)
+  const match = /@([^\s@]*)$/.exec(before)
+  if (!match) return null
+  return { start: match.index, query: match[1] ?? '' }
+}
+
+function closeMention(): void {
+  mentionPopup.classList.remove('open')
+  mentionPopup.replaceChildren()
+  mentionItems = []
+  mentionStart = -1
+}
+
+function scheduleMentionQuery(): void {
+  if (mentionTimer !== undefined) window.clearTimeout(mentionTimer)
+  mentionTimer = window.setTimeout(() => {
+    const token = mentionToken()
+    if (!token) {
+      closeMention()
+      return
+    }
+    mentionStart = token.start
+    mentionRequestId += 1
+    api.postMessage({ type: 'queryMentions', query: token.query, requestId: String(mentionRequestId) })
+  }, 100)
+}
+
+function onMentionResults(requestId: string, items: MentionItem[]): void {
+  if (requestId !== String(mentionRequestId)) return
+  const token = mentionToken()
+  if (!token) {
+    closeMention()
+    return
+  }
+  mentionStart = token.start
+  mentionItems = items
+  mentionActive = 0
+  renderMentionPopup()
+}
+
+function renderMentionPopup(): void {
+  mentionPopup.replaceChildren()
+  if (mentionItems.length === 0) {
+    mentionPopup.classList.remove('open')
+    return
+  }
+  mentionItems.forEach((item, index) => {
+    const row = document.createElement('button')
+    row.className = `mention-row${index === mentionActive ? ' active' : ''}`
+    const name = document.createElement('span')
+    name.textContent = item.name
+    const pathText = document.createElement('span')
+    pathText.className = 'mention-name'
+    pathText.textContent = item.path
+    row.append(name, pathText)
+    row.addEventListener('mousedown', (event) => {
+      event.preventDefault()
+      selectMention(index)
+    })
+    mentionPopup.appendChild(row)
+  })
+  mentionPopup.classList.add('open')
+}
+
+function selectMention(index: number): void {
+  const item = mentionItems[index]
+  if (!item || mentionStart < 0) return
+  const caret = inputElement.selectionStart ?? 0
+  const before = inputElement.value.slice(0, mentionStart)
+  const after = inputElement.value.slice(caret)
+  const inserted = /\s/.test(item.path) ? `@"${item.path}" ` : `@${item.path} `
+  inputElement.value = `${before}${inserted}${after}`
+  const position = before.length + inserted.length
+  inputElement.setSelectionRange(position, position)
+  closeMention()
+  inputElement.focus()
+}
+
+inputElement.addEventListener('input', () => {
+  scheduleMentionQuery()
+})
+
+inputElement.addEventListener('blur', () => closeMention())
+
 inputElement.addEventListener('keydown', (event: KeyboardEvent) => {
   // An IME composition uses Enter to commit; never send that.
   if (event.isComposing || event.keyCode === 229) return
+
+  // The mention popup owns these keys while it is open.
+  if (mentionPopup.classList.contains('open') && mentionItems.length > 0) {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      mentionActive = (mentionActive + 1) % mentionItems.length
+      renderMentionPopup()
+      return
+    }
+    if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      mentionActive = (mentionActive - 1 + mentionItems.length) % mentionItems.length
+      renderMentionPopup()
+      return
+    }
+    if (event.key === 'Enter' || event.key === 'Tab') {
+      event.preventDefault()
+      selectMention(mentionActive)
+      return
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      closeMention()
+      return
+    }
+  }
 
   if (event.key === 'Enter') {
     if (event.shiftKey && !event.metaKey && !event.ctrlKey) return // newline

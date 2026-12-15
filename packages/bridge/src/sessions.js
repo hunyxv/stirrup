@@ -430,6 +430,27 @@ export function createSessionService({
       return resolveModel(/** @type {any} */ ({}))
     },
 
+    /**
+     * Stop owning a session (it was deleted). Cancels a live turn first.
+     *
+     * @param {string} sessionId
+     */
+    drop(sessionId) {
+      const id = String(sessionId)
+      const handle = owned.get(id)
+      if (handle) {
+        try {
+          if (running.has(id)) handle.agent?.cancel?.({ kind: 'user' })
+          handle.dispose?.()
+        } catch {
+          /* best effort */
+        }
+      }
+      owned.delete(id)
+      running.delete(id)
+      live.delete(id)
+    },
+
     dispose() {
       for (const dispose of disposers) {
         try {

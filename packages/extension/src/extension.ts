@@ -52,6 +52,8 @@ let turnRunning = false
  * applied in order (skipping indexes the baseline already contains).
  */
 let restoringStream = false
+/** The last prompt's content blocks, so a failed turn can be retried. */
+let lastPromptContent: any[] | undefined
 const bufferedDeltas: Array<{ messageId: string; index: number; text: string }> = []
 const streamNextIndex = new Map<string, number>()
 
@@ -318,6 +320,7 @@ async function handleWebviewMessage(message: WebviewMessage, context: vscode.Ext
           ...(image.name ? { name: image.name } : {}),
         })
       }
+      lastPromptContent = content
       await client.request('session/prompt', {
         sessionId: id,
         content,
@@ -373,6 +376,87 @@ async function handleWebviewMessage(message: WebviewMessage, context: vscode.Ext
 
   if (message.type === 'newSession') {
     await startNewSession()
+    return
+  }
+
+  if (message.type === 'sessions') {
+    await offerRecentSessions()
+    return
+  }
+
+  if (message.type === 'renameSession') {
+    if (!client?.connected) return
+    const target = message.sessionId ?? ''
+    if (!target) return
+    try {
+      const listed = await client.request('session/list', {})
+      const current = (listed.sessions ?? []).find((session) => session.sessionId === target)
+      const title = await vscode.window.showInputBox({
+        title: 'Stirrup: 重命名会话',
+        prompt: '输入新的标题',
+        value: current?.title ?? '',
+      })
+      if (!title?.trim()) return
+      await client.request('session/rename', { sessionId: target, title: title.trim() })
+      await offerRecentSessions()
+    } catch (error) {
+      panel?.append('error', error instanceof Error ? error.message : String(error))
+    }
+    return
+  }
+
+  if (message.type === 'deleteSession') {
+    if (!client?.connected) return
+    const target = message.sessionId ?? ''
+    if (!target) return
+    const choice = await vscode.window.showWarningMessage(
+      '删除会话会移除它的对话记录、评审决定与回退快照，不可恢复。继续？',
+      { modal: true },
+      '删除',
+    )
+    if (choice !== '删除') return
+    try {
+      await client.request('session/delete', { sessionId: target })
+      if (sessionId === target) {
+        sessionId = undefined
+        panel?.clear()
+        renderedTurns.clear()
+        highestSeq.clear()
+        reviewHashes.clear()
+        reviewBaselines.clear()
+      }
+      await offerRecentSessions()
+    } catch (error) {
+      panel?.append('error', error instanceof Error ? error.message : String(error))
+    }
+    return
+  }
+
+  if (message.type === 'retry') {
+    if (!client?.connected) {
+      panel?.append('error', 'Not connected.')
+      return
+    }
+    if (!lastPromptContent?.length) {
+      panel?.append('error', '没有可重试的内容。')
+      return
+    }
+    try {
+      const id = await ensureSession(context)
+      await client.request('session/prompt', { sessionId: id, content: lastPromptContent, context: collectEditorContext() })
+    } catch (error) {
+      panel?.append('error', error instanceof Error ? error.message : String(error))
+    }
+    return
+  }
+
+  if (message.type === 'insertCode') {
+    await insertCodeIntoEditor(message.code ?? '', message.language)
+    return
+  }
+
+  if (message.type === 'queryMentions') {
+    void queryMentionFiles(message.query ?? '', message.requestId ?? '0')
     return
   }
 
@@ -604,6 +688,8 @@ function renderSessionEvent(params: unknown): void {
   if (type === 'assistant/message') {
     // The durable message replaces whatever streamed live.
     panel?.streamEnd()
+    const thinking = extractThinking(data)
+    if (thinking) panel?.thinking(thinking)
     const text = extractText(data)
     if (text) panel?.append('assistant', text)
     return
@@ -637,6 +723,7 @@ function renderSessionEvent(params: unknown): void {
       const error = reason.error ?? {}
       const code = error.code ? ` [${error.code}]` : ''
       panel?.append('error', `✖ turn failed${code}: ${error.message ?? 'unknown error'}`)
+      if (lastPromptContent?.length) panel?.offerRetry()
     } else if (reason.kind === 'completed') {
       panel?.append('info', '✔ turn completed')
     } else {
@@ -648,6 +735,67 @@ function renderSessionEvent(params: unknown): void {
 
 
   // Everything else stays in the "Stirrup" output channel only.
+}
+
+function extractThinking(data: unknown): string | undefined {
+  if (!data || typeof data !== 'object') return undefined
+  const record = data as { content?: unknown; message?: { content?: unknown } }
+  const blocks = record.content ?? record.message?.content
+  if (!Array.isArray(blocks)) return undefined
+  const joined = blocks
+    .filter((block) => block && typeof block === 'object')
+    .filter((block) => (block as { type?: unknown }).type === 'reasoning')
+    .map((block) => (typeof (block as { text?: unknown }).text === 'string' ? String((block as { text: string }).text) : ''))
+    .join('\n')
+    .trim()
+  return joined ? joined.slice(0, 20000) : undefined
+}
+
+/** Insert a code block into the active editor: replace selection, else insert at cursor. */
+async function insertCodeIntoEditor(code: string, language?: string): Promise<void> {
+  const editor = vscode.window.activeTextEditor
+  if (!editor) {
+    panel?.append('error', '没有活动编辑器可插入代码。')
+    return
+  }
+  const selection = editor.selection
+  const ok = await editor.edit((edit) => {
+    if (selection.isEmpty) edit.insert(selection.active, code)
+    else edit.replace(selection, code)
+  })
+  if (ok) {
+    output?.appendLine(`inserted ${code.length} chars${language ? ` (${language})` : ''}`)
+  }
+}
+
+let mentionCache: { at: number; files: string[] } | undefined
+
+/** Answer a webview @-mention query from the workspace file list. */
+async function queryMentionFiles(query: string, requestId: string): Promise<void> {
+  const root = workspaceRoot
+  if (!root) {
+    panel?.mentionResults(requestId, [])
+    return
+  }
+  try {
+    if (!mentionCache || Date.now() - mentionCache.at > 15000) {
+      const uris = await vscode.workspace.findFiles('**/*', '**/{node_modules,.git,dist}/**', 8000)
+      mentionCache = {
+        at: Date.now(),
+        files: uris
+          .map((uri) => path.relative(root, uri.fsPath))
+          .filter((relative) => relative && !relative.startsWith('..')),
+      }
+    }
+    const needle = query.toLowerCase()
+    const items = mentionCache.files
+      .filter((file) => file.toLowerCase().includes(needle))
+      .slice(0, 40)
+      .map((file) => ({ path: file, name: path.basename(file) }))
+    panel?.mentionResults(requestId, items)
+  } catch {
+    panel?.mentionResults(requestId, [])
+  }
 }
 
 function extractText(data: unknown): string | undefined {
@@ -1126,6 +1274,20 @@ async function refreshReview(): Promise<void> {
       deleted: summary.deleted,
       files: summary.files,
     })
+
+    // Reveal the first file that still has undecided blocks, without stealing focus.
+    const autoOpen = vscode.workspace.getConfiguration('stirrup').get<boolean>('autoOpenChanges', true)
+    const pendingFile = state.find((file) => file.pending > 0) ?? (summary.total > 0 ? { path: summary.files[0]?.path } : undefined)
+    if (autoOpen && pendingFile?.path && workspaceRoot) {
+      try {
+        await vscode.window.showTextDocument(vscode.Uri.file(path.join(workspaceRoot, pendingFile.path)), {
+          preview: true,
+          preserveFocus: true,
+        })
+      } catch {
+        /* opening a file is best effort */
+      }
+    }
   } catch (error) {
     output?.appendLine(`review/summary failed: ${error instanceof Error ? error.message : String(error)}`)
   }

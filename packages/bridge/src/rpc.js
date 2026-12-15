@@ -186,6 +186,30 @@ export function createDispatcher({
       return
     }
 
+    if (method === 'session/rename') {
+      const sessionId = String(params?.sessionId ?? '')
+      const title = String(params?.title ?? '').trim()
+      if (!sessionId || !title) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'session/rename requires sessionId and a non-empty title'))
+        return
+      }
+      history.rename(sessionId, title)
+      reply(resultResponse(id, {}))
+      return
+    }
+
+    if (method === 'session/delete') {
+      const sessionId = String(params?.sessionId ?? '')
+      if (!sessionId) {
+        reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'session/delete requires a sessionId'))
+        return
+      }
+      sessions.drop(sessionId)
+      history.remove(sessionId)
+      reply(resultResponse(id, {}))
+      return
+    }
+
     if (method === 'session/list') {
       const owned = new Set(sessions.listOwned())
       const list = history
@@ -443,7 +467,7 @@ export function createDispatcher({
     if (method === 'approval/respond') {
       const requestId = String(params?.requestId ?? '')
       const outcome = String(params?.outcome ?? '')
-      if (!requestId || !['allowed-once', 'rejected', 'cancelled'].includes(outcome)) {
+      if (!requestId || !['allowed-once', 'rejected', 'cancelled', 'allow-session'].includes(outcome)) {
         reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'approval/respond requires requestId and a known outcome'))
         return
       }

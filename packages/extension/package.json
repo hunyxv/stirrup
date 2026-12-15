@@ -2,7 +2,7 @@
   "name": "stirrup",
   "displayName": "Stirrup — DSH Agent Panel",
   "description": "Unofficial. Mount a DeepSeek Harness (DSH) agent in a VS Code sidebar panel, with native diff review.",
-  "version": "0.0.25",
+  "version": "0.0.26",
   "private": true,
   "publisher": "hunyxv",
   "license": "Apache-2.0",
@@ -77,6 +77,11 @@
           "type": "boolean",
           "default": true,
           "description": "Connect to the bridge when VS Code starts."
+        },
+        "stirrup.autoOpenChanges": {
+          "type": "boolean",
+          "default": true,
+          "description": "Reveal the first changed file in the editor when a turn ends (without stealing focus)."
         }
       }
     }

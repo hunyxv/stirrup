@@ -281,3 +281,45 @@ test('an invalid outcome is refused before it can reach a waiting agent', async 
     bridge.dispose()
   }
 })
+
+test('allow-session remembers the tool for this session only', async () => {
+  const host = createFakeHost()
+  const bridge = await startBridge(host)
+  const client = new Client(bridge.socketPath)
+  try {
+    await client.handshake()
+    const sessionId = await createSession(client)
+
+    const first = host.ask(sessionId, { agent: { session: { id: sessionId } }, toolName: 'bash', reason: 'run' })
+    const notice = await client.waitFor((message) => message.method === 'approval/request')
+    await client.request(3, 'approval/respond', { requestId: notice.params.requestId, outcome: 'allow-session' })
+    assert.equal((await first).outcome, 'allowed-once')
+
+    // Same session, same tool: answered without another round-trip.
+    const second = host.ask(sessionId, { agent: { session: { id: sessionId } }, toolName: 'bash', reason: 'run again' })
+    assert.equal((await second).outcome, 'allowed-once')
+
+    // Same session, different tool: still asks.
+    const other = host.ask(sessionId, { agent: { session: { id: sessionId } }, toolName: 'write', reason: 'edit' })
+    const asked = await client.waitFor(
+      (message) => message.method === 'approval/request' && message.params.toolName === 'write',
+    )
+    assert.equal(asked.params.toolName, 'write')
+    await client.request(4, 'approval/respond', { requestId: asked.params.requestId, outcome: 'rejected' })
+    assert.equal((await other).outcome, 'rejected')
+
+    // Another session does not inherit the allowlist. (A fresh id: the helper
+    // reuses request id 2, which would return the already-seen response.)
+    const otherCreated = await client.request(6, 'session/create', { cwd: '/tmp/proj', model: { provider: 'p', model: 'm' } })
+    const otherSession = otherCreated.result.sessionId
+    const fresh = host.ask(otherSession, { agent: { session: { id: otherSession } }, toolName: 'bash', reason: 'new session' })
+    const askFresh = await client.waitFor(
+      (message) => message.method === 'approval/request' && message.params.sessionId === otherSession,
+    )
+    await client.request(5, 'approval/respond', { requestId: askFresh.params.requestId, outcome: 'allowed-once' })
+    assert.equal((await fresh).outcome, 'allowed-once')
+  } finally {
+    client.close()
+    bridge.dispose()
+  }
+})

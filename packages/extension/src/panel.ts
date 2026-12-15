@@ -15,6 +15,8 @@ export type EntryKind =
   | 'info'
   | 'error'
   | 'assistant'
+  | 'thinking'
+  | 'retry'
   | 'tool'
   | 'approval'
   | 'question'
@@ -79,6 +81,11 @@ export interface PromptImage {
   name?: string
 }
 
+export interface MentionItem {
+  path: string
+  name: string
+}
+
 export interface WebviewMessage {
   type:
     | 'prompt'
@@ -94,7 +101,18 @@ export interface WebviewMessage {
     | 'checkpoints'
     | 'restoreCheckpoint'
     | 'selectModel'
+    | 'sessions'
+    | 'renameSession'
+    | 'deleteSession'
+    | 'retry'
+    | 'insertCode'
+    | 'queryMentions'
   text?: string
+  /** insertCode */
+  code?: string
+  language?: string
+  /** queryMentions */
+  query?: string
   /** prompt only: attached images, each base64 without the data: prefix. */
   images?: PromptImage[]
   requestId?: string
@@ -216,6 +234,20 @@ export class AgentPanel implements vscode.WebviewViewProvider {
     this.post({ type: 'stream', id, kind, text })
   }
 
+  /** A collapsible reasoning block (durable message, not the live stream). */
+  thinking(text: string): void {
+    this.post({ type: 'entry', entry: { kind: 'thinking', text } })
+  }
+
+  /** Offer a retry after a failed turn. */
+  offerRetry(): void {
+    this.post({ type: 'retry-offer' })
+  }
+
+  mentionResults(requestId: string, items: MentionItem[]): void {
+    this.post({ type: 'mentionResults', requestId, items })
+  }
+
   /** Replace the live text with a baseline (a client that joined mid-attempt). */
   streamSet(id: string, text: string): void {
     this.post({ type: 'streamSet', id, text })
@@ -244,7 +276,7 @@ export class AgentPanel implements vscode.WebviewViewProvider {
     this.post({ type: 'change-resolved', ...args })
   }
 
-  resolveApproval(requestId: string, outcome: 'allowed-once' | 'rejected' | 'cancelled'): void {
+  resolveApproval(requestId: string, outcome: 'allowed-once' | 'rejected' | 'cancelled' | 'allow-session'): void {
     this.post({ type: 'approval-resolved', requestId, outcome })
   }
 
@@ -297,7 +329,7 @@ export class AgentPanel implements vscode.WebviewViewProvider {
   #dot.connecting { background: #d29922; }
   #dot.error { background: #f85149; }
   #detail { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #model, #rollback, #new {
+  #model, #sessions, #rollback, #new {
     flex: none; padding: 2px 8px; font-size: 11px;
     background: var(--vscode-button-secondaryBackground);
     color: var(--vscode-button-secondaryForeground);
@@ -313,6 +345,53 @@ export class AgentPanel implements vscode.WebviewViewProvider {
   .row.error { color: var(--vscode-errorForeground); font-size: 11px; }
   .row.assistant { margin-top: 2px; }
   /* Markdown */
+  .thinking { margin: 2px 0; }
+  .thinking summary { cursor: pointer; color: var(--vscode-descriptionForeground); font-size: 11px; }
+  .thinking .markdown { color: var(--vscode-descriptionForeground); font-size: .92em; }
+  .code-block { position: relative; margin: 6px 0; }
+  .code-block pre { margin: 0; }
+  .code-toolbar {
+    display: flex; gap: 6px; align-items: center; justify-content: flex-end;
+    font-size: 11px; color: var(--vscode-descriptionForeground); padding: 2px 4px;
+  }
+  .code-toolbar button {
+    background: none; border: 1px solid var(--vscode-panel-border); border-radius: 4px;
+    color: inherit; cursor: pointer; font-size: 11px; padding: 1px 6px;
+  }
+  .code-toolbar button:hover { background: var(--vscode-list-hoverBackground); }
+  .code-toolbar .lang { margin-right: auto; }
+  .tok-kw { color: var(--vscode-symbolIcon-keywordForeground, #c586c0); }
+  .tok-str { color: var(--vscode-symbolIcon-stringForeground, #ce9178); }
+  .tok-num { color: var(--vscode-symbolIcon-numberForeground, #b5cea8); }
+  .tok-com { color: var(--vscode-descriptionForeground); font-style: italic; }
+  .retry-row { display: flex; gap: 8px; align-items: center; }
+  .retry-row button {
+    background: var(--vscode-button-background); color: var(--vscode-button-foreground);
+    border: none; border-radius: 4px; padding: 3px 10px; cursor: pointer;
+  }
+  .sessions-search {
+    width: 100%; box-sizing: border-box; margin-bottom: 6px; font-size: 11px;
+    background: var(--vscode-input-background); color: var(--vscode-input-foreground);
+    border: 1px solid var(--vscode-input-border, transparent); border-radius: 3px; padding: 3px 6px;
+  }
+  .session-actions { display: inline-flex; gap: 4px; margin-left: 6px; }
+  .session-actions button {
+    background: none; border: none; color: inherit; cursor: pointer; padding: 0 3px; font-size: 12px;
+    opacity: .65;
+  }
+  .session-actions button:hover { opacity: 1; }
+  #mention-popup {
+    position: absolute; left: 10px; right: 10px; bottom: 100%;
+    max-height: 180px; overflow-y: auto; display: none; z-index: 5;
+    background: var(--vscode-editorSuggestWidget-background, var(--vscode-editorWidget-background));
+    border: 1px solid var(--vscode-editorSuggestWidget-border, var(--vscode-panel-border));
+    border-radius: 4px; box-shadow: 0 2px 8px rgba(0,0,0,.3);
+  }
+  #mention-popup.open { display: block; }
+  .mention-row { display: block; width: 100%; text-align: left; background: none; border: none;
+    color: inherit; padding: 4px 8px; cursor: pointer; font-size: 12px; }
+  .mention-row.active, .mention-row:hover { background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
+  .mention-row .mention-name { opacity: .7; font-size: 11px; margin-left: 6px; }
   .entry.streaming .stream-text { white-space: pre-wrap; word-break: break-word; }
   .entry.streaming .stream-text::after { content: '▍'; opacity: .45; margin-left: 1px; }
   .markdown > :first-child { margin-top: 0; }
@@ -475,6 +554,7 @@ export class AgentPanel implements vscode.WebviewViewProvider {
   <div id="status">
     <span id="dot"></span><span id="detail">not connected</span>
     <button id="model" title="Switch this session's model route (provider/model)">模型</button>
+    <button id="sessions" title="Browse, rename or delete previous sessions">会话</button>
     <button id="rollback" title="Roll the code and the conversation back to an earlier turn">⏪ 回退</button>
     <button id="new" title="Start a new session instead of continuing this one">＋ New</button>
   </div>

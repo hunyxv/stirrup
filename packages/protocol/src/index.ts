@@ -386,7 +386,7 @@ export interface CheckpointListResult {
 // Consent
 // ---------------------------------------------------------------------------
 
-export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled'
+export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'allow-session'
 
 export interface ApprovalRespondParams {
   requestId: string
@@ -497,6 +497,8 @@ export interface ClientRequests {
   ping: { params: PingParams; result: PingResult }
   'session/create': { params: SessionCreateParams; result: SessionCreateResult }
   'session/list': { params: Record<string, never>; result: SessionListResult }
+  'session/rename': { params: { sessionId: string; title: string }; result: Record<string, never> }
+  'session/delete': { params: SessionRefParams; result: Record<string, never> }
   'session/resume': { params: SessionRefParams; result: SessionCreateResult }
   'session/prompt': { params: SessionPromptParams; result: SessionPromptResult }
   'session/cancel': { params: SessionRefParams; result: Record<string, never> }

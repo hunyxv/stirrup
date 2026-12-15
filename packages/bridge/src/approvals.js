@@ -16,6 +16,7 @@
  */
 
 /** @typedef {'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'} ApprovalOutcome */
+/** @typedef {'allowed-once' | 'rejected' | 'cancelled' | 'allow-session'} ClientApprovalOutcome */
 
 const DEFAULT_TIMEOUT_MS = 300_000
 
@@ -28,8 +29,10 @@ const DEFAULT_TIMEOUT_MS = 300_000
  * @param {(stats: { answerers: number, seen: number, pending: number, last?: string }) => void} [deps.onChange]
  */
 export function createApprovalBroker({ log, broadcast, clientCount, timeoutMs = DEFAULT_TIMEOUT_MS, onChange }) {
-  /** @type {Map<string, (outcome: ApprovalOutcome | null) => void>} */
+  /** @type {Map<string, { settle: (outcome: ApprovalOutcome | null) => void, toolName: string, sessionId: string }>} */
   const pending = new Map()
+  /** Tools allowed for the rest of a session ("always allow this tool here"). @type {Map<string, Set<string>>} */
+  const sessionAllowed = new Map()
   let sequence = 0
   /** Observability: written to `state.json` so a shell can tell what happened. */
   /** @type {{ answerers: number, seen: number, pending: number, last?: string }} */
@@ -70,6 +73,12 @@ export function createApprovalBroker({ log, broadcast, clientCount, timeoutMs = 
         if (lifetime?.aborted) return 'cancelled'
         if (clientCount() === 0) return next()
         if (req?.signal?.aborted) return 'cancelled'
+        const toolName = String(req?.toolName ?? 'tool')
+        if (sessionAllowed.get(sessionId)?.has(toolName)) {
+          stats.last = `${toolName}:allowed-session`
+          publish()
+          return 'allowed-once'
+        }
 
         sequence += 1
         const requestId = `apr-${Date.now()}-${sequence}`
@@ -81,10 +90,14 @@ export function createApprovalBroker({ log, broadcast, clientCount, timeoutMs = 
             resolve(null)
           }, timeoutMs)
 
-          pending.set(requestId, (outcome) => {
-            clearTimeout(timer)
-            pending.delete(requestId)
-            resolve(outcome)
+          pending.set(requestId, {
+            settle: (outcome) => {
+              clearTimeout(timer)
+              pending.delete(requestId)
+              resolve(outcome)
+            },
+            toolName,
+            sessionId,
           })
         })
 
@@ -105,8 +118,8 @@ export function createApprovalBroker({ log, broadcast, clientCount, timeoutMs = 
         req?.signal?.addEventListener?.(
           'abort',
           () => {
-            const settle = pending.get(requestId)
-            if (settle) settle('cancelled')
+            const entry = pending.get(requestId)
+            if (entry) entry.settle('cancelled')
           },
           { once: true },
         )
@@ -130,19 +143,29 @@ export function createApprovalBroker({ log, broadcast, clientCount, timeoutMs = 
 
     /**
      * @param {string} requestId
-     * @param {ApprovalOutcome} outcome
+     * @param {ClientApprovalOutcome} outcome
      * @returns {boolean} whether a pending request matched
      */
     respond(requestId, outcome) {
-      const settle = pending.get(requestId)
-      if (!settle) return false
-      settle(outcome)
+      const entry = pending.get(requestId)
+      if (!entry) return false
+      if (outcome === 'allow-session') {
+        let allowed = sessionAllowed.get(entry.sessionId)
+        if (!allowed) {
+          allowed = new Set()
+          sessionAllowed.set(entry.sessionId, allowed)
+        }
+        allowed.add(entry.toolName)
+        entry.settle('allowed-once')
+      } else {
+        entry.settle(outcome)
+      }
       return true
     },
 
     /** Called when the editor goes away: hand every open question back to Desktop. */
     releaseAll() {
-      for (const settle of [...pending.values()]) settle(null)
+      for (const entry of [...pending.values()]) entry.settle(null)
       pending.clear()
     },
 

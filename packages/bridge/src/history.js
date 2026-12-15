@@ -182,6 +182,32 @@ export function createHistoryStore({ dir, log }) {
       return { sessionId, meta: readMeta(sessionId), events }
     },
 
+    /**
+     * Rename a session in its stored metadata.
+     *
+     * @param {string} sessionId
+     * @param {string} title
+     */
+    rename(sessionId, title) {
+      const meta = readMeta(sessionId)
+      if (!meta) return false
+      this.remember(sessionId, { title: String(title).slice(0, 120) })
+      return true
+    },
+
+    /**
+     * Delete a session's directory: transcript, meta, review state, snapshots.
+     *
+     * @param {string} sessionId
+     */
+    remove(sessionId) {
+      try {
+        fs.rmSync(sessionDir(sessionId), { recursive: true, force: true })
+      } catch {
+        /* best effort */
+      }
+    },
+
     /** @param {string} sessionId */
     remember(sessionId, meta = {}) {
       try {
