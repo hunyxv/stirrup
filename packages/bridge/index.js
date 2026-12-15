@@ -20,6 +20,7 @@ import { createCheckpointService } from './src/checkpoint.js'
 import { createSnapshotStore } from './src/snapshots.js'
 import { createScopedSetup, readPresets } from './src/sessions.js'
 import { createReviewService } from './src/review.js'
+import { createReviewStore } from './src/review-store.js'
 import { createSessionService } from './src/sessions.js'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -59,11 +60,13 @@ export function apply(ctx, config = {}) {
   const options = normalizeOptions(config)
 
   ctx.effect(() => {
+    const paths = resolvePaths(options)
     const contextStore = createContextStore({ log: options.log })
     const review = createReviewService({
       ctx,
       log: options.log,
       broadcast: (message) => hub.broadcast(message),
+      store: createReviewStore({ dir: paths.dir, log: options.log }),
     })
     const adapters = createAdapterRegistry({
       log: options.log,
@@ -82,7 +85,6 @@ export function apply(ctx, config = {}) {
     /** @type {{ broadcast: (message: unknown) => void, clientCount: () => number }} */
     const hub = { broadcast: () => {}, clientCount: () => 0 }
 
-    const paths = resolvePaths(options)
     const history = createHistoryStore({ dir: paths.dir, log: options.log })
     const snapshots = createSnapshotStore({ dir: paths.dir, log: options.log, review })
     /** @param {Record<string, unknown>} state */

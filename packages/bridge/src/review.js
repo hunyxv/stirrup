@@ -106,8 +106,9 @@ export function applyReverts(turnEndText, hunks, reverted) {
  * @param {any} deps.ctx
  * @param {(level: 'info'|'warn'|'error', message: string) => void} deps.log
  * @param {(message: unknown) => void} [deps.broadcast] Notifies every surface that a decision changed.
+ * @param {{ readTurns: (id: string) => Record<string, number>, writeTurn: (id: string, turn: number, seq: number) => void, readEntry: (id: string, turn: number, key: string) => any, writeEntry: (id: string, turn: number, key: string, entry: any) => void }} [deps.store] Durable review state.
  */
-export function createReviewService({ ctx, log, broadcast }) {
+export function createReviewService({ ctx, log, broadcast, store }) {
   /** @type {Map<string, Map<number, number>>} sessionId -> turn -> event seq */
   const turns = new Map()
   /**
@@ -135,6 +136,24 @@ export function createReviewService({ ctx, log, broadcast }) {
       turns.set(sessionId, byTurn)
     }
     byTurn.set(turn, Number(seq))
+    store?.writeTurn(sessionId, turn, Number(seq))
+  }
+
+  /**
+   * Load persisted turns into memory on first use after a reload.
+   *
+   * @param {any} sessionId
+   * @returns {Map<number, number> | undefined}
+   */
+  function hydratedTurns(sessionId) {
+    const existing = turns.get(sessionId)
+    if (existing && existing.size > 0) return existing
+    const persisted = store?.readTurns(sessionId) ?? {}
+    const entries = Object.entries(persisted)
+    if (entries.length === 0) return existing
+    const map = new Map(entries.map(([key, value]) => [Number(key), Number(value)]))
+    turns.set(sessionId, map)
+    return map
   }
 
   /** @param {any} sessionId */
@@ -153,7 +172,7 @@ export function createReviewService({ ctx, log, broadcast }) {
    * @returns {number}
    */
   function resolveSeq(sessionId, turn) {
-    const byTurn = turns.get(sessionId)
+    const byTurn = hydratedTurns(sessionId)
     if (!byTurn || byTurn.size === 0) {
       throw Object.assign(
         new Error('No recorded workspace/changes for this session yet. Ask the agent to modify a file first.'),
@@ -181,7 +200,7 @@ export function createReviewService({ ctx, log, broadcast }) {
    * @returns {number | undefined}
    */
   function resolveTurn(sessionId, turn) {
-    const byTurn = turns.get(sessionId)
+    const byTurn = hydratedTurns(sessionId)
     if (!byTurn || byTurn.size === 0) return undefined
     if (turn !== undefined && turn !== null && byTurn.has(Number(turn))) return Number(turn)
     return [...byTurn.keys()].sort((a, b) => a - b).at(-1)
@@ -315,6 +334,23 @@ export function createReviewService({ ctx, log, broadcast }) {
     const existing = working.get(key)
     if (existing) return { state: existing, resolved, key, created: false }
 
+    // After a reload the recorder may be gone while the decisions survive.
+    const persisted = store?.readEntry(sessionId, resolveTurn(sessionId, turn) ?? 0, resolved.file.path)
+    if (persisted && Array.isArray(persisted.hunks)) {
+      const state = {
+        turnEndText: String(persisted.turnEndText ?? ''),
+        baselineText: String(persisted.baselineText ?? ''),
+        hunks: persisted.hunks,
+        // JSON keys are strings; the lookups use numeric hunk indexes.
+        decisions: /** @type {any} */ (
+          new Map(Object.entries(persisted.decisions ?? {}).map(([key, value]) => [Number(key), value]))
+        ),
+        lastHash: String(persisted.lastHash ?? ''),
+      }
+      working.set(key, state)
+      return { state, resolved, key, created: false, restored: true }
+    }
+
     const diff = await service.diff({ sessionId, turn, path: target })
     if (diff.kind !== 'text') return { state: null, resolved, key, created: false, reason: `no line comparison (${diff.kind})` }
     if (diff.baseline === null) {
@@ -341,6 +377,29 @@ export function createReviewService({ ctx, log, broadcast }) {
   /**
    * Tell every surface that this turn's decisions changed, so the panel and the
    * editor never show different facts.
+   *
+   * @param {string} sessionId
+   * @param {number | undefined} turn
+   * @param {string} [path]
+   */
+  /**
+   * @param {string} sessionId
+   * @param {number | undefined} turn
+   * @param {string} path
+   * @param {any} state
+   */
+  function persist(sessionId, turn, path, state) {
+    store?.writeEntry(sessionId, resolveTurn(sessionId, turn) ?? 0, path, {
+      turnEndText: state.turnEndText,
+      baselineText: state.baselineText,
+      hunks: state.hunks,
+      decisions: Object.fromEntries(state.decisions),
+      lastHash: state.lastHash,
+    })
+  }
+
+  /**
+   * Tell every surface that this turn's decisions changed.
    *
    * @param {string} sessionId
    * @param {number | undefined} turn
@@ -379,6 +438,7 @@ export function createReviewService({ ctx, log, broadcast }) {
 
     seeded.state.decisions.set(Number(index), 'kept')
     const { pending, kept, reverted } = counts(seeded.state)
+    persist(sessionId, turn, seeded.resolved.file.path, seeded.state)
     announce(sessionId, turn, seeded.resolved.file.path)
     return { reverted: true, remaining: pending, counts: { pending, kept, reverted } }
   }
@@ -412,6 +472,7 @@ export function createReviewService({ ctx, log, broadcast }) {
     state.lastHash = contentHash(next)
 
     const { pending, kept, reverted } = counts(state)
+    persist(sessionId, turn, seeded.resolved.file.path, seeded.state)
     announce(sessionId, turn, seeded.resolved.file.path)
     return { reverted: true, remaining: pending, counts: { pending, kept, reverted } }
   }
@@ -461,6 +522,7 @@ export function createReviewService({ ctx, log, broadcast }) {
         state.lastHash = contentHash(next)
       }
       results.push({ path: file.path, ...counts(state) })
+      persist(sessionId, turn, file.path, state)
     }
 
     announce(sessionId, turn)

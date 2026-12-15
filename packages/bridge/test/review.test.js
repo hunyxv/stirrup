@@ -707,3 +707,53 @@ test('turn end captures a restorable snapshot of the changed file', async () => 
     bridge.dispose()
   }
 })
+
+test('review decisions and the turn mapping survive a bridge reload', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stirrup-review-'))
+  const file = path.join(cwd, 'note.txt')
+  fs.writeFileSync(file, AFTER)
+  const socketPath = path.join(
+    os.tmpdir(),
+    `stirrup-reload-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.sock`,
+  )
+  const recorder = makeRecorder({ cwd, hunks: HUNKS })
+
+  const host1 = createFakeHost({ cwd, recorder })
+  apply(host1.ctx, { socketPath, logLevel: 'error' })
+  while (!fs.existsSync(socketPath)) await wait(20)
+  const client1 = new Client(socketPath)
+  const sessionId = (await (async () => {
+    await client1.handshake()
+    const created = await client1.request(2, 'session/create', { cwd, model: { provider: 'p', model: 'm' } })
+    return created.result.sessionId
+  })())
+
+  await host1.emit('session/event', { id: sessionId }, { seq: 9, type: 'workspace/changes', data: { turn: 1 } })
+  await client1.request(3, 'review/keepHunk', { sessionId, turn: 1, path: 'note.txt', index: 0 })
+  await wait(80)
+  client1.close()
+  host1.disposers.forEach((fn) => fn())
+  await wait(120)
+
+  // A second bridge over the same directory: fresh in-memory state, same disk.
+  const host2 = createFakeHost({ cwd, recorder })
+  apply(host2.ctx, { socketPath, logLevel: 'error' })
+  while (!fs.existsSync(socketPath)) await wait(20)
+  const client2 = new Client(socketPath)
+  try {
+    await client2.handshake()
+    // Re-opening the session under the same id is what the editor does on reload.
+    await client2.request(2, 'session/create', { sessionId, cwd, model: { provider: 'p', model: 'm' } })
+
+    const state = await client2.request(3, 'review/state', { sessionId, turn: 1 })
+    assert.equal(state.result.files[0].kept, 1, 'the decision was read back from disk')
+    assert.equal(state.result.files[0].pending, 0)
+
+    const diff = await client2.request(4, 'review/diff', { sessionId, turn: 1, path: 'note.txt' })
+    assert.deepEqual(diff.result.hunks.map((hunk) => hunk.state), ['kept'])
+    assert.equal(diff.result.baseline, BEFORE)
+  } finally {
+    client2.close()
+    host2.disposers.forEach((fn) => fn())
+  }
+})
