@@ -58,6 +58,8 @@ export function createSessionService({
 }) {
   /** @type {Map<string, any>} sessionId -> AgentHandle */
   const owned = new Map()
+  /** Sessions whose turn is live, so a prompt becomes a steer instead of a queue. */
+  const running = new Set()
   /** @type {Array<() => void>} */
   let disposers = []
 
@@ -85,6 +87,48 @@ export function createSessionService({
       )
     }
     return chosen
+  }
+
+  /**
+   * Relay one process-local assistant frame as protocol notifications.
+   *
+   * Only deltas that carry displayable text are forwarded; block markers and
+   * tool-call deltas are structural noise for the panel.
+   *
+   * @param {string} sessionId
+   * @param {any} frame
+   */
+  function forwardStream(sessionId, frame) {
+    if (!frame || typeof frame !== 'object') return
+    if (frame.type === 'chunk') {
+      const chunk = frame.chunk
+      if (!chunk || (chunk.type !== 'text-delta' && chunk.type !== 'reasoning-delta')) return
+      const text = String(chunk.text ?? '')
+      if (!text) return
+      broadcast({
+        jsonrpc: '2.0',
+        method: 'assistant/delta',
+        params: {
+          sessionId,
+          messageId: String(frame.attemptId),
+          index: Number(frame.index ?? 0),
+          kind: chunk.type === 'reasoning-delta' ? 'reasoning' : 'text',
+          text,
+        },
+      })
+      return
+    }
+    if (frame.type === 'end') {
+      broadcast({
+        jsonrpc: '2.0',
+        method: 'assistant/stream-end',
+        params: {
+          sessionId,
+          messageId: String(frame.attemptId),
+          outcome: frame.outcome?.kind === 'committed' ? 'committed' : 'abandoned',
+        },
+      })
+    }
   }
 
   return {
@@ -129,6 +173,8 @@ export function createSessionService({
         ctx.on('agent/status', (/** @type {any} */ payload) => {
           const sessionId = String(payload?.agent?.session?.id)
           if (!owned.has(sessionId)) return
+          if (payload?.status === 'running') running.add(sessionId)
+          else running.delete(sessionId)
           broadcast({
             jsonrpc: '2.0',
             method: 'agent/status',
@@ -141,6 +187,25 @@ export function createSessionService({
           if (!owned.has(sessionId)) return
           log('error', `session ${sessionId} agent error: ${String(payload?.error ?? 'unknown')}`)
         }),
+
+        ...(typeof ctx.on === 'function'
+          ? [
+              ctx.on(
+                'agent/assistant-stream',
+                (/** @type {any} */ payload) => {
+                  const sessionId = String(payload?.agent?.session?.id)
+                  if (!owned.has(sessionId)) return
+                  try {
+                    forwardStream(sessionId, payload?.frame)
+                  } catch (error) {
+                    log('warn', `could not forward stream frame: ${String(error)}`)
+                  }
+                },
+                // Scope-filtered event: without `global` a root listener sees none.
+                { global: true },
+              ),
+            ]
+          : []),
       ]
       return () => this.dispose()
     },
@@ -209,16 +274,34 @@ export function createSessionService({
         throw Object.assign(new Error('session/prompt requires at least one content block'), { code: 'INVALID_PARAMS' })
       }
 
+      // Images are promoted to durable attachments before any message exists,
+      // so a wire caller can never cite a reference it did not upload.
+      let messageContent = content
+      if (content.some((part) => part.type === 'image')) {
+        const attachments = typeof ctx?.get === 'function' ? ctx.get('attachments') : ctx?.attachments
+        if (!attachments || typeof attachments.admitPromptContent !== 'function') {
+          throw Object.assign(new Error('this composition cannot admit image attachments'), { code: 'UNSUPPORTED' })
+        }
+        messageContent = await attachments.admitPromptContent(content)
+      }
+
       const messageId = crypto.randomUUID()
       // A UserMessage needs its identity and role: `followup` takes the finished
       // message (the SDK helper would normally set both), and `session-data`
       // refuses to fork a prefix containing an anonymous user message.
-      handle.agent.followup({
+      const message = {
         id: messageId,
         role: 'user',
-        content,
+        content: messageContent,
         source: { kind: 'user' },
-      })
+      }
+      // While a turn is live the prompt joins the next step (steer) — the step
+      // boundary is where the agent can still adjust; an idle agent starts a turn.
+      if (running.has(sessionId) && typeof handle.agent.steer === 'function') {
+        handle.agent.steer(message)
+      } else {
+        handle.agent.followup(message)
+      }
       return { messageId }
     },
 
@@ -406,13 +489,28 @@ function readHostDefaultModel(ctx) {
  */
 function normalizeContent(input) {
   if (!Array.isArray(input)) return []
-  /** @type {Array<{ type: string, text?: string, uri?: string, name?: string }>} */
+  /** @type {Array<any>} */
   const out = []
   for (const block of input) {
     if (!block || typeof block !== 'object') continue
     const item = /** @type {any} */ (block)
     if (item.type === 'text' && typeof item.text === 'string' && item.text.trim()) {
       out.push({ type: 'text', text: item.text })
+      continue
+    }
+    if (
+      item.type === 'image' &&
+      ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(item.mediaType) &&
+      typeof item.data === 'string' &&
+      item.data.length > 0 &&
+      item.data.length <= 16 * 1024 * 1024
+    ) {
+      out.push({
+        type: 'image',
+        mediaType: item.mediaType,
+        data: item.data,
+        ...(typeof item.name === 'string' ? { name: item.name } : {}),
+      })
       continue
     }
     if (item.type === 'resource_link' && typeof item.uri === 'string') {

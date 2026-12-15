@@ -87,6 +87,144 @@ const logElement = document.getElementById('log') as HTMLDivElement
 const dotElement = document.getElementById('dot') as HTMLSpanElement
 const detailElement = document.getElementById('detail') as HTMLSpanElement
 const inputElement = document.getElementById('input') as HTMLTextAreaElement
+const IDLE_PLACEHOLDER = '让 DSH Agent 做点什么…（Enter 发送，Shift+Enter 换行）'
+const RUNNING_PLACEHOLDER = '运行中……继续输入会注入下一步（Enter 发送）'
+
+/** Live partial answers, keyed by attempt id. */
+const streamElements = new Map<string, HTMLElement>()
+
+function onStreamDelta(id: string, text: string): void {
+  let row = streamElements.get(id)
+  if (!row) {
+    row = document.createElement('div')
+    row.className = 'entry assistant streaming'
+    const body = document.createElement('div')
+    body.className = 'markdown stream-text'
+    row.appendChild(body)
+    logElement.appendChild(row)
+    streamElements.set(id, row)
+  }
+  const body = row.firstElementChild as HTMLElement | null
+  if (body) body.textContent = (body.textContent ?? '') + text
+  if (pinnedToEnd) scrollToEnd()
+}
+
+function removeStream(id: string): void {
+  const row = streamElements.get(id)
+  if (!row) return
+  row.remove()
+  streamElements.delete(id)
+}
+
+function clearStreams(): void {
+  for (const row of streamElements.values()) row.remove()
+  streamElements.clear()
+}
+
+interface PendingImage {
+  mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+  data: string
+  name?: string
+}
+
+const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const
+const pendingImages: PendingImage[] = []
+const attachmentsElement = document.getElementById('attachments') as HTMLDivElement
+const composerElement = document.getElementById('composer') as HTMLDivElement
+
+function renderAttachments(): void {
+  attachmentsElement.replaceChildren()
+  pendingImages.forEach((image, index) => {
+    const chip = document.createElement('span')
+    chip.className = 'attachment-chip'
+    const preview = document.createElement('img')
+    preview.src = `data:${image.mediaType};base64,${image.data}`
+    preview.alt = image.name ?? 'image'
+    const name = document.createElement('span')
+    name.textContent = image.name ?? `图片 ${index + 1}`
+    const remove = document.createElement('button')
+    remove.textContent = '✕'
+    remove.title = '移除图片'
+    remove.addEventListener('click', () => {
+      pendingImages.splice(index, 1)
+      renderAttachments()
+    })
+    chip.append(preview, name, remove)
+    attachmentsElement.appendChild(chip)
+  })
+}
+
+function addImageFile(file: File): void {
+  if (!(IMAGE_TYPES as readonly string[]).includes(file.type)) return
+  const reader = new FileReader()
+  reader.onload = () => {
+    const result = typeof reader.result === 'string' ? reader.result : ''
+    const comma = result.indexOf(',')
+    const data = comma >= 0 ? result.slice(comma + 1) : result
+    if (!data) return
+    pendingImages.push({
+      mediaType: file.type as PendingImage['mediaType'],
+      data,
+      ...(file.name ? { name: file.name } : {}),
+    })
+    renderAttachments()
+  }
+  reader.readAsDataURL(file)
+}
+
+inputElement.addEventListener('paste', (event: ClipboardEvent) => {
+  const items = Array.from(event.clipboardData?.items ?? [])
+  let gotImage = false
+  for (const item of items) {
+    if (item.kind === 'file' && item.type.startsWith('image/')) {
+      const file = item.getAsFile()
+      if (file) {
+        addImageFile(file)
+        gotImage = true
+      }
+    }
+  }
+  if (gotImage) event.preventDefault()
+})
+
+composerElement.addEventListener('dragover', (event) => event.preventDefault())
+composerElement.addEventListener('drop', (event) => {
+  const files = Array.from(event.dataTransfer?.files ?? []).filter((file) => file.type.startsWith('image/'))
+  if (files.length === 0) return
+  event.preventDefault()
+  for (const file of files) addImageFile(file)
+})
+
+/** Sent prompts, recalled with ArrowUp/ArrowDown. */
+const promptHistory: string[] = []
+let historyIndex = -1
+let draftBeforeHistory = ''
+
+function resetHistoryNavigation(): void {
+  historyIndex = -1
+  draftBeforeHistory = ''
+}
+
+function recallHistory(direction: -1 | 1): boolean {
+  if (promptHistory.length === 0) return false
+  if (historyIndex === -1) {
+    if (direction === 1) return false
+    draftBeforeHistory = inputElement.value
+    historyIndex = promptHistory.length
+  }
+  const next = historyIndex + direction
+  if (next >= promptHistory.length) {
+    historyIndex = -1
+    inputElement.value = draftBeforeHistory
+  } else if (next < 0) {
+    return false
+  } else {
+    historyIndex = next
+    inputElement.value = promptHistory[next] ?? ''
+  }
+  inputElement.setSelectionRange(inputElement.value.length, inputElement.value.length)
+  return true
+}
 
 document.getElementById('new')?.addEventListener('click', () => {
   api.postMessage({ type: 'newSession' })
@@ -115,6 +253,9 @@ window.addEventListener('message', (event: MessageEvent) => {
   const message = event.data as
     | { type: 'state'; state: { status: string; detail: string } }
     | { type: 'entry'; entry: Entry }
+    | { type: 'stream'; id: string; kind: string; text: string }
+    | { type: 'streamEnd'; id?: string }
+    | { type: 'running'; running: boolean }
     | { type: 'tool'; callId: string; status: 'ok' | 'error'; result?: string }
     | { type: 'approval-resolved'; requestId: string; outcome: string }
     | { type: 'question-resolved'; requestId: string; outcome: 'answered' | 'cancelled' }
@@ -135,7 +276,23 @@ window.addEventListener('message', (event: MessageEvent) => {
     return
   }
   if (message.type === 'entry') {
+    // The durable answer replaces any live stream for this turn. Info entries
+    // (turn started, agent status) must NOT clear it: one can arrive mid-stream.
+    if (message.entry.kind === 'assistant') clearStreams()
     addEntry(message.entry)
+    return
+  }
+  if (message.type === 'stream') {
+    onStreamDelta(message.id, message.text)
+    return
+  }
+  if (message.type === 'streamEnd') {
+    if (message.id) removeStream(message.id)
+    else clearStreams()
+    return
+  }
+  if (message.type === 'running') {
+    inputElement.placeholder = message.running ? RUNNING_PLACEHOLDER : IDLE_PLACEHOLDER
     return
   }
   if (message.type === 'tool') {
@@ -155,6 +312,7 @@ window.addEventListener('message', (event: MessageEvent) => {
     return
   }
   if (message.type === 'clear') {
+    clearStreams()
     logElement.replaceChildren()
   }
 })
@@ -716,16 +874,42 @@ document.getElementById('doctor')?.addEventListener('click', () => {
 })
 
 inputElement.addEventListener('keydown', (event: KeyboardEvent) => {
-  if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+  // An IME composition uses Enter to commit; never send that.
+  if (event.isComposing || event.keyCode === 229) return
+
+  if (event.key === 'Enter') {
+    if (event.shiftKey && !event.metaKey && !event.ctrlKey) return // newline
     event.preventDefault()
     send()
+    return
+  }
+  if (event.key === 'ArrowUp' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    const atStart = inputElement.selectionStart === 0 && inputElement.selectionEnd === 0
+    if (atStart || historyIndex !== -1) {
+      if (recallHistory(-1)) event.preventDefault()
+    }
+    return
+  }
+  if (event.key === 'ArrowDown' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    if (historyIndex !== -1 && recallHistory(1)) event.preventDefault()
   }
 })
 
 function send(): void {
   const text = inputElement.value.trim()
-  if (!text) return
-  addEntry({ kind: 'user', text })
-  api.postMessage({ type: 'prompt', text })
+  if (!text && pendingImages.length === 0) return
+  const shown = pendingImages.length > 0
+    ? `${text}${text ? ' ' : ''}[${pendingImages.length} 张图片]`.trim()
+    : text
+  addEntry({ kind: 'user', text: shown })
+  api.postMessage({
+    type: 'prompt',
+    text,
+    ...(pendingImages.length > 0 ? { images: pendingImages.map((image) => ({ ...image })) } : {}),
+  })
+  if (text && promptHistory[promptHistory.length - 1] !== text) promptHistory.push(text)
+  resetHistoryNavigation()
   inputElement.value = ''
+  pendingImages.length = 0
+  renderAttachments()
 }

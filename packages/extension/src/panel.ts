@@ -72,6 +72,13 @@ export interface Entry {
   result?: string
 }
 
+export interface PromptImage {
+  mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+  /** Base64 without the data: prefix. */
+  data: string
+  name?: string
+}
+
 export interface WebviewMessage {
   type:
     | 'prompt'
@@ -88,6 +95,8 @@ export interface WebviewMessage {
     | 'restoreCheckpoint'
     | 'selectModel'
   text?: string
+  /** prompt only: attached images, each base64 without the data: prefix. */
+  images?: PromptImage[]
   requestId?: string
   outcome?: 'allowed-once' | 'rejected' | 'cancelled'
   /** openDiff / reviewAction only */
@@ -202,6 +211,20 @@ export class AgentPanel implements vscode.WebviewViewProvider {
     this.post({ type: 'entry', entry: { kind: 'checkpoints', checkpoints: entry } })
   }
 
+  /** Append live text to the in-progress answer for this attempt. */
+  streamDelta(id: string, kind: string, text: string): void {
+    this.post({ type: 'stream', id, kind, text })
+  }
+
+  /** Drop the live element (the durable message replaces it, or the attempt died). */
+  streamEnd(id?: string): void {
+    this.post({ type: 'streamEnd', ...(id ? { id } : {}) })
+  }
+
+  setRunning(running: boolean): void {
+    this.post({ type: 'running', running })
+  }
+
   clear(): void {
     this.post({ type: 'clear' })
   }
@@ -285,6 +308,8 @@ export class AgentPanel implements vscode.WebviewViewProvider {
   .row.error { color: var(--vscode-errorForeground); font-size: 11px; }
   .row.assistant { margin-top: 2px; }
   /* Markdown */
+  .entry.streaming .stream-text { white-space: pre-wrap; word-break: break-word; }
+  .entry.streaming .stream-text::after { content: '▍'; opacity: .45; margin-left: 1px; }
   .markdown > :first-child { margin-top: 0; }
   .markdown > :last-child { margin-bottom: 0; }
   .markdown p { margin: 6px 0; }
@@ -450,7 +475,8 @@ export class AgentPanel implements vscode.WebviewViewProvider {
   </div>
   <div id="log"></div>
   <div id="composer">
-    <textarea id="input" placeholder="让 DSH Agent 做点什么…（⌘/Ctrl+Enter 发送）"></textarea>
+    <div id="attachments"></div>
+    <textarea id="input" placeholder="让 DSH Agent 做点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
   </div>
   <div id="actions">
     <button id="send">Send</button>

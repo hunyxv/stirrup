@@ -757,3 +757,170 @@ test('review decisions and the turn mapping survive a bridge reload', async () =
     host2.disposers.forEach((fn) => fn())
   }
 })
+
+test('assistant stream frames reach clients as assistant/delta notifications', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stirrup-review-'))
+  fs.writeFileSync(path.join(cwd, 'note.txt'), AFTER)
+  const host = createFakeHost({ cwd, recorder: makeRecorder({ cwd, hunks: HUNKS }) })
+  const bridge = await startBridge(host)
+  const client = new Client(bridge.socketPath)
+  try {
+    await client.handshake()
+    const created = await client.request(2, 'session/create', { cwd, model: { provider: 'p', model: 'm' } })
+    const sessionId = created.result.sessionId
+    const agent = { session: { id: sessionId } }
+
+    await host.emit('agent/assistant-stream', {
+      agent,
+      frame: { type: 'start', attemptId: 'a1', revision: 1, turn: 1, step: 1 },
+    })
+    await host.emit('agent/assistant-stream', {
+      agent,
+      frame: { type: 'chunk', attemptId: 'a1', revision: 2, index: 0, time: 1, chunk: { type: 'block-start', index: 0, blockType: 'text' } },
+    })
+    await host.emit('agent/assistant-stream', {
+      agent,
+      frame: { type: 'chunk', attemptId: 'a1', revision: 3, index: 1, time: 2, chunk: { type: 'text-delta', index: 0, text: 'Hel' } },
+    })
+    await host.emit('agent/assistant-stream', {
+      agent,
+      frame: { type: 'chunk', attemptId: 'a1', revision: 4, index: 2, time: 3, chunk: { type: 'text-delta', index: 0, text: 'lo' } },
+    })
+    await host.emit('agent/assistant-stream', {
+      agent,
+      frame: { type: 'chunk', attemptId: 'a1', revision: 5, index: 3, time: 4, chunk: { type: 'reasoning-delta', index: 1, text: 'hmm' } },
+    })
+    await host.emit('agent/assistant-stream', {
+      agent,
+      frame: { type: 'end', attemptId: 'a1', revision: 6, index: 4, outcome: { kind: 'committed', eventType: 'assistant/message', seq: 12 } },
+    })
+
+    const delta = await client.waitFor((message) => message.method === 'assistant/delta')
+    assert.equal(delta.params.sessionId, sessionId)
+    assert.equal(delta.params.messageId, 'a1')
+    assert.equal(delta.params.kind, 'text')
+    assert.equal(delta.params.text, 'Hel')
+
+    const deltas = client.messages.filter((message) => message.method === 'assistant/delta')
+    assert.equal(deltas.length, 3, 'two text deltas and one reasoning delta, block markers skipped')
+    assert.equal(deltas[1].params.text, 'lo')
+    assert.equal(deltas[2].params.kind, 'reasoning')
+
+    const end = await client.waitFor((message) => message.method === 'assistant/stream-end')
+    assert.equal(end.params.messageId, 'a1')
+    assert.equal(end.params.outcome, 'committed')
+  } finally {
+    client.close()
+    bridge.dispose()
+  }
+})
+
+test('a prompt sent during a live turn steers instead of queueing a turn', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stirrup-review-'))
+  const host = createFakeHost({ cwd, recorder: makeRecorder({ cwd, hunks: HUNKS }) })
+  /** @type {string[]} */
+  const calls = []
+  host.ctx.agents.create = async (options) => ({
+    agent: {
+      session: { id: String(options.sessionId) },
+      followup() { calls.push('followup') },
+      steer() { calls.push('steer') },
+      cancel() {},
+      whenIdle: async () => {},
+      model: { current: () => ({ provider: 'p', model: 'm' }), select: () => {} },
+    },
+  })
+  const bridge = await startBridge(host)
+  const client = new Client(bridge.socketPath)
+  try {
+    await client.handshake()
+    const created = await client.request(2, 'session/create', { cwd, model: { provider: 'p', model: 'm' } })
+    const sessionId = created.result.sessionId
+    const agent = { session: { id: sessionId } }
+
+    await host.emit('agent/status', { agent, status: 'running' })
+    await client.request(3, 'session/prompt', { sessionId, content: [{ type: 'text', text: 'change course' }] })
+    assert.deepEqual(calls, ['steer'])
+
+    await host.emit('agent/status', { agent, status: 'idle' })
+    await client.request(4, 'session/prompt', { sessionId, content: [{ type: 'text', text: 'new turn' }] })
+    assert.deepEqual(calls, ['steer', 'followup'])
+  } finally {
+    client.close()
+    bridge.dispose()
+  }
+})
+
+test('image parts are admitted through the attachment store before the message is queued', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stirrup-review-'))
+  const host = createFakeHost({ cwd, recorder: makeRecorder({ cwd, hunks: HUNKS }) })
+  const baseGet = host.ctx.get
+  /** @type {any} */
+  let queued
+  host.ctx.get = (name) =>
+    name === 'attachments'
+      ? {
+          admitPromptContent: async (parts) =>
+            parts.map((part) =>
+              part.type === 'image'
+                ? { type: 'image', attachment: { attachmentId: 'sha256:abc', mediaType: part.mediaType } }
+                : part,
+            ),
+        }
+      : baseGet.call(host.ctx, name)
+  host.ctx.agents.create = async (options) => ({
+    agent: {
+      session: { id: String(options.sessionId) },
+      followup(message) { queued = message },
+      steer(message) { queued = message },
+      cancel() {},
+      whenIdle: async () => {},
+      model: { current: () => ({ provider: 'p', model: 'm' }), select: () => {} },
+    },
+  })
+  const bridge = await startBridge(host)
+  const client = new Client(bridge.socketPath)
+  try {
+    await client.handshake()
+    const created = await client.request(2, 'session/create', { cwd, model: { provider: 'p', model: 'm' } })
+    const sessionId = created.result.sessionId
+    const response = await client.request(3, 'session/prompt', {
+      sessionId,
+      content: [
+        { type: 'text', text: 'look at this' },
+        { type: 'image', mediaType: 'image/png', data: 'iVBORw0KGgo=', name: 'shot.png' },
+      ],
+    })
+    assert.ok(response.result?.messageId)
+    assert.equal(queued.content[0].type, 'text')
+    assert.deepEqual(queued.content[1], {
+      type: 'image',
+      attachment: { attachmentId: 'sha256:abc', mediaType: 'image/png' },
+    })
+  } finally {
+    client.close()
+    bridge.dispose()
+  }
+})
+
+test('an image prompt is refused when the composition has no attachment store', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stirrup-review-'))
+  const host = createFakeHost({ cwd, recorder: makeRecorder({ cwd, hunks: HUNKS }) })
+  const baseGet = host.ctx.get
+  host.ctx.get = (name) => (name === 'attachments' ? undefined : baseGet.call(host.ctx, name))
+  const bridge = await startBridge(host)
+  const client = new Client(bridge.socketPath)
+  try {
+    await client.handshake()
+    const created = await client.request(2, 'session/create', { cwd, model: { provider: 'p', model: 'm' } })
+    const response = await client.request(3, 'session/prompt', {
+      sessionId: created.result.sessionId,
+      content: [{ type: 'image', mediaType: 'image/png', data: 'iVBORw0KGgo=' }],
+    })
+    assert.ok(response.error, 'the prompt was rejected')
+    assert.match(response.error.message, /image attachments/)
+  } finally {
+    client.close()
+    bridge.dispose()
+  }
+})

@@ -93,6 +93,16 @@ export function activate(context: vscode.ExtensionContext): void {
       const resolved = params as { requestId?: string; outcome?: 'answered' | 'cancelled' }
       if (resolved?.requestId) panel?.resolveQuestion(resolved.requestId, resolved.outcome ?? 'cancelled')
     }
+    if (method === 'assistant/delta') {
+      const delta = params as { sessionId?: string; messageId?: string; text?: string; kind?: string }
+      if (delta?.sessionId === sessionId && delta.messageId && delta.kind !== 'reasoning') {
+        panel?.streamDelta(delta.messageId, delta.kind ?? 'text', delta.text ?? '')
+      }
+    }
+    if (method === 'assistant/stream-end') {
+      const ended = params as { sessionId?: string; messageId?: string }
+      if (ended?.sessionId === sessionId && ended.messageId) panel?.streamEnd(ended.messageId)
+    }
     if (method === 'agent/status') {
       const statusParams = params as { sessionId?: string; status?: string }
       const key = String(statusParams?.sessionId ?? 'default')
@@ -102,6 +112,7 @@ export function activate(context: vscode.ExtensionContext): void {
         return
       }
       lastStatus.set(key, status)
+      if (statusParams?.sessionId === sessionId) panel?.setRunning(status === 'running')
       panel?.append('info', `agent ${status}`)
     }
   })
@@ -248,12 +259,11 @@ async function handleWebviewMessage(message: WebviewMessage, context: vscode.Ext
   }
 
   if (message.type === 'prompt') {
-    const text = message.text?.trim()
-    if (!text) return
-    if (turnRunning) {
-      panel?.append('error', 'A turn is already running — wait for it or press Stop.')
-      return
-    }
+    const text = message.text?.trim() ?? ''
+    const images = Array.isArray(message.images) ? message.images : []
+    if (!text && images.length === 0) return
+    // A prompt sent while a turn is live joins the next step (the bridge steers),
+    // so the composer stays usable during a run.
     if (!client?.connected) {
       panel?.append('error', 'Not connected. Run "Stirrup: Connect" first.')
       return
@@ -268,9 +278,23 @@ async function handleWebviewMessage(message: WebviewMessage, context: vscode.Ext
       for (const skipped of expanded.skipped) {
         panel?.append('info', `@${skipped.written} 未附加：${skipped.reason}`)
       }
+      const content: Array<
+        | { type: 'text'; text: string }
+        | { type: 'image'; mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'; data: string; name?: string }
+      > = []
+      if (expanded.text.trim()) content.push({ type: 'text', text: expanded.text })
+      for (const image of images) {
+        if (!image?.data || !image?.mediaType) continue
+        content.push({
+          type: 'image',
+          mediaType: image.mediaType,
+          data: image.data,
+          ...(image.name ? { name: image.name } : {}),
+        })
+      }
       await client.request('session/prompt', {
         sessionId: id,
-        content: [{ type: 'text', text: expanded.text }],
+        content,
         context: collectEditorContext(),
       })
     } catch (error) {
@@ -537,6 +561,7 @@ function renderSessionEvent(params: unknown): void {
 
   if (type === 'turn/start') {
     turnRunning = true
+    panel?.setRunning(true)
     panel?.append('info', '▸ turn started')
     return
   }
@@ -551,6 +576,8 @@ function renderSessionEvent(params: unknown): void {
   }
 
   if (type === 'assistant/message') {
+    // The durable message replaces whatever streamed live.
+    panel?.streamEnd()
     const text = extractText(data)
     if (text) panel?.append('assistant', text)
     return
@@ -576,6 +603,8 @@ function renderSessionEvent(params: unknown): void {
 
   if (type === 'turn/end') {
     turnRunning = false
+    panel?.streamEnd()
+    panel?.setRunning(false)
     void refreshReview()
     const reason = data.reason ?? {}
     if (reason.kind === 'error') {

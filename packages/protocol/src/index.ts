@@ -128,8 +128,17 @@ export interface ModelInfo extends ModelSelection {
   source?: 'session' | 'default'
 }
 
+export type PromptImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+
 export type PromptContent =
   | { type: 'text'; text: string }
+  | {
+      type: 'image'
+      mediaType: PromptImageMediaType
+      /** Base64 of the image bytes (canonical, no data: prefix). */
+      data: string
+      name?: string
+    }
   | { type: 'resource_link'; uri: string; name?: string }
 
 export interface SessionCreateParams {
@@ -400,9 +409,20 @@ export interface SessionEventNotification {
 
 export interface AssistantDeltaNotification {
   sessionId: string
+  /** The attempt's identity: every delta of one attempt shares it. */
   messageId: string
+  /** Dense zero-based position within the attempt. */
   index: number
+  /** Visible answer text by default; reasoning deltas are flagged. */
+  kind?: 'text' | 'reasoning'
   text: string
+}
+
+export interface AssistantStreamEndNotification {
+  sessionId: string
+  messageId: string
+  /** `committed` means a durable assistant/message replaced the stream. */
+  outcome: 'committed' | 'abandoned'
 }
 
 export interface AgentStatusNotification {
@@ -498,6 +518,7 @@ export interface ClientNotifications {
 export interface ServerNotifications {
   'session/event': SessionEventNotification
   'assistant/delta': AssistantDeltaNotification
+  'assistant/stream-end': AssistantStreamEndNotification
   'agent/status': AgentStatusNotification
   'edit/captured': EditCapturedNotification
   'turn/changes': TurnChangesNotification
