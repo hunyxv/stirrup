@@ -924,3 +924,55 @@ test('an image prompt is refused when the composition has no attachment store', 
     bridge.dispose()
   }
 })
+
+test('resuming mid-attempt returns the streamed text and its next index', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'stirrup-review-'))
+  fs.writeFileSync(path.join(cwd, 'note.txt'), AFTER)
+  const host = createFakeHost({ cwd, recorder: makeRecorder({ cwd, hunks: HUNKS }) })
+  const bridge = await startBridge(host)
+  const client = new Client(bridge.socketPath)
+  try {
+    await client.handshake()
+    const created = await client.request(2, 'session/create', { cwd, model: { provider: 'p', model: 'm' } })
+    const sessionId = created.result.sessionId
+    const agent = { session: { id: sessionId } }
+
+    await host.emit('agent/assistant-stream', {
+      agent,
+      frame: { type: 'start', attemptId: 'a1', revision: 1, turn: 2, step: 3 },
+    })
+    await host.emit('agent/assistant-stream', {
+      agent,
+      frame: { type: 'chunk', attemptId: 'a1', revision: 2, index: 0, time: 1, chunk: { type: 'text-delta', index: 0, text: 'Hel' } },
+    })
+    await host.emit('agent/assistant-stream', {
+      agent,
+      frame: { type: 'chunk', attemptId: 'a1', revision: 3, index: 1, time: 2, chunk: { type: 'block-start', index: 1, blockType: 'tool-call' } },
+    })
+    await host.emit('agent/assistant-stream', {
+      agent,
+      frame: { type: 'chunk', attemptId: 'a1', revision: 4, index: 2, time: 3, chunk: { type: 'text-delta', index: 0, text: 'lo' } },
+    })
+
+    // A client joining now (resume of a session this bridge already owns) gets
+    // the text accumulated so far and the chunk index to continue from.
+    const resumed = await client.request(3, 'session/resume', { sessionId })
+    assert.deepEqual(resumed.result.stream, {
+      attemptId: 'a1',
+      turn: 2,
+      step: 3,
+      nextIndex: 3,
+      text: 'Hello',
+    })
+
+    await host.emit('agent/assistant-stream', {
+      agent,
+      frame: { type: 'end', attemptId: 'a1', revision: 5, index: 3, outcome: { kind: 'committed', eventType: 'assistant/message', seq: 20 } },
+    })
+    const afterEnd = await client.request(4, 'session/resume', { sessionId })
+    assert.equal(afterEnd.result.stream, null, 'a finished attempt leaves no live stream')
+  } finally {
+    client.close()
+    bridge.dispose()
+  }
+})

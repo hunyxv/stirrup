@@ -60,6 +60,13 @@ export function createSessionService({
   const owned = new Map()
   /** Sessions whose turn is live, so a prompt becomes a steer instead of a queue. */
   const running = new Set()
+  /**
+   * Accumulated live stream per session, so a client joining (or reconnecting)
+   * mid-attempt gets the text so far plus the index to continue from.
+   *
+   * @type {Map<string, { attemptId: string, turn: number, step: number, nextIndex: number, text: string }>}
+   */
+  const live = new Map()
   /** @type {Array<() => void>} */
   let disposers = []
 
@@ -89,6 +96,14 @@ export function createSessionService({
     return chosen
   }
 
+  /** @param {string} sessionId */
+  function streamState(sessionId) {
+    const state = live.get(String(sessionId))
+    return state
+      ? { attemptId: state.attemptId, turn: state.turn, step: state.step, nextIndex: state.nextIndex, text: state.text }
+      : null
+  }
+
   /**
    * Relay one process-local assistant frame as protocol notifications.
    *
@@ -100,11 +115,34 @@ export function createSessionService({
    */
   function forwardStream(sessionId, frame) {
     if (!frame || typeof frame !== 'object') return
+    const attemptId = String(frame.attemptId ?? '')
+    if (frame.type === 'start') {
+      live.set(sessionId, {
+        attemptId,
+        turn: Number(frame.turn ?? 0),
+        step: Number(frame.step ?? 0),
+        nextIndex: 0,
+        text: '',
+      })
+      return
+    }
     if (frame.type === 'chunk') {
       const chunk = frame.chunk
-      if (!chunk || (chunk.type !== 'text-delta' && chunk.type !== 'reasoning-delta')) return
+      if (!chunk || (chunk.type !== 'text-delta' && chunk.type !== 'reasoning-delta')) {
+        // Structural chunks still advance the index the client must continue from.
+        const state = live.get(sessionId)
+        if (state && state.attemptId === attemptId) state.nextIndex = Number(frame.index ?? state.nextIndex) + 1
+        return
+      }
       const text = String(chunk.text ?? '')
       if (!text) return
+      let state = live.get(sessionId)
+      if (!state || state.attemptId !== attemptId) {
+        state = { attemptId, turn: 0, step: 0, nextIndex: 0, text: '' }
+        live.set(sessionId, state)
+      }
+      state.nextIndex = Number(frame.index ?? state.nextIndex) + 1
+      if (chunk.type === 'text-delta') state.text += text
       broadcast({
         jsonrpc: '2.0',
         method: 'assistant/delta',
@@ -119,6 +157,8 @@ export function createSessionService({
       return
     }
     if (frame.type === 'end') {
+      const state = live.get(sessionId)
+      if (state && state.attemptId === attemptId) live.delete(sessionId)
       broadcast({
         jsonrpc: '2.0',
         method: 'assistant/stream-end',
@@ -241,12 +281,12 @@ export function createSessionService({
 
     /**
      * @param {any} params
-     * @returns {Promise<{ sessionId: string }>}
+     * @returns {Promise<{ sessionId: string, stream: any }>}
      */
     async resume(params) {
       const sessionId = String(params?.sessionId ?? '')
       if (!sessionId) throw Object.assign(new Error('session/resume requires sessionId'), { code: 'INVALID_PARAMS' })
-      if (owned.has(sessionId)) return { sessionId }
+      if (owned.has(sessionId)) return { sessionId, stream: streamState(sessionId) }
 
       const handle = await ctx.agents.resume({
         resumeSessionId: sessionId,
@@ -258,7 +298,16 @@ export function createSessionService({
       // Keep an existing cwd/title; only touch the timestamp of a resumed entry.
       history?.remember(sessionId, {})
       log('info', `session ${sessionId} resumed`)
-      return { sessionId }
+      return { sessionId, stream: streamState(sessionId) }
+    },
+
+    /**
+     * The live attempt of a session, or null. Exposed for reconnecting clients.
+     *
+     * @param {string} sessionId
+     */
+    streamState(sessionId) {
+      return streamState(sessionId)
     },
 
     /**
@@ -391,6 +440,8 @@ export function createSessionService({
       }
       disposers = []
       owned.clear()
+      running.clear()
+      live.clear()
     },
   }
 }

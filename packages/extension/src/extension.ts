@@ -46,6 +46,21 @@ const lastStatus = new Map<string, string>()
 const reviewBaselines = new Map<string, string>()
 /** One turn at a time: a second send while running would fork the conversation. */
 let turnRunning = false
+/**
+ * Mid-attempt join: while a resume is in flight, incoming deltas are buffered
+ * so the baseline replaces whatever the element showed and the rest are
+ * applied in order (skipping indexes the baseline already contains).
+ */
+let restoringStream = false
+const bufferedDeltas: Array<{ messageId: string; index: number; text: string }> = []
+const streamNextIndex = new Map<string, number>()
+
+function applyStreamDelta(messageId: string, index: number, text: string): void {
+  const next = streamNextIndex.get(messageId)
+  if (next !== undefined && index < next) return
+  streamNextIndex.set(messageId, index + 1)
+  panel?.streamDelta(messageId, 'text', text)
+}
 /** callId -> tool name, for cards awaiting their result. */
 const inFlightTools = new Set<string>()
 
@@ -94,14 +109,19 @@ export function activate(context: vscode.ExtensionContext): void {
       if (resolved?.requestId) panel?.resolveQuestion(resolved.requestId, resolved.outcome ?? 'cancelled')
     }
     if (method === 'assistant/delta') {
-      const delta = params as { sessionId?: string; messageId?: string; text?: string; kind?: string }
+      const delta = params as { sessionId?: string; messageId?: string; index?: number; text?: string; kind?: string }
       if (delta?.sessionId === sessionId && delta.messageId && delta.kind !== 'reasoning') {
-        panel?.streamDelta(delta.messageId, delta.kind ?? 'text', delta.text ?? '')
+        const entry = { messageId: delta.messageId, index: Number(delta.index ?? 0), text: delta.text ?? '' }
+        if (restoringStream) bufferedDeltas.push(entry)
+        else applyStreamDelta(entry.messageId, entry.index, entry.text)
       }
     }
     if (method === 'assistant/stream-end') {
       const ended = params as { sessionId?: string; messageId?: string }
-      if (ended?.sessionId === sessionId && ended.messageId) panel?.streamEnd(ended.messageId)
+      if (ended?.sessionId === sessionId && ended.messageId) {
+        panel?.streamEnd(ended.messageId)
+        streamNextIndex.delete(ended.messageId)
+      }
     }
     if (method === 'agent/status') {
       const statusParams = params as { sessionId?: string; status?: string }
@@ -185,6 +205,9 @@ export function deactivate(): void {
   highestSeq.clear()
   lastStatus.clear()
   inFlightTools.clear()
+  streamNextIndex.clear()
+  bufferedDeltas.length = 0
+  restoringStream = false
   baselineProvider?.invalidate()
   client?.dispose()
   client = undefined
@@ -206,6 +229,9 @@ async function connect(context: vscode.ExtensionContext): Promise<void> {
   highestSeq.clear()
   lastStatus.clear()
   inFlightTools.clear()
+  streamNextIndex.clear()
+  bufferedDeltas.length = 0
+  restoringStream = false
   baselineProvider?.invalidate()
 
   try {
@@ -879,7 +905,11 @@ async function resumeSession(targetSessionId: string): Promise<void> {
     return
   }
   try {
-    await client.request('session/resume', { sessionId: targetSessionId })
+    restoringStream = true
+    bufferedDeltas.length = 0
+    streamNextIndex.clear()
+
+    const resumed = await client.request('session/resume', { sessionId: targetSessionId })
     sessionId = targetSessionId
     panel?.clear()
     renderedTurns.clear()
@@ -893,8 +923,21 @@ async function resumeSession(targetSessionId: string): Promise<void> {
     panel?.append('info', `session ${targetSessionId.slice(0, 8)} resumed`)
     for (const event of history.events ?? []) renderSessionEvent(event)
     panel?.append('info', `replayed ${(history.events ?? []).length} recorded event(s)`)
+
+    // A live attempt keeps running while we replayed; show its text so far and
+    // continue from the index the bridge says is next.
+    const stream = (resumed as { stream?: { attemptId: string; nextIndex: number; text: string } | null })?.stream
+    if (stream && stream.attemptId) {
+      streamNextIndex.set(stream.attemptId, Number(stream.nextIndex ?? 0))
+      if (stream.text) panel?.streamSet(stream.attemptId, stream.text)
+      if (stream.text) panel?.setRunning(true)
+    }
   } catch (error) {
     panel?.append('error', error instanceof Error ? error.message : String(error))
+  } finally {
+    restoringStream = false
+    const pending = bufferedDeltas.splice(0)
+    for (const delta of pending) applyStreamDelta(delta.messageId, delta.index, delta.text)
   }
 }
 

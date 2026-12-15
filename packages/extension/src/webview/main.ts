@@ -109,6 +109,23 @@ function onStreamDelta(id: string, text: string): void {
   if (pinnedToEnd) scrollToEnd()
 }
 
+/** Show a baseline: a client that reconnected mid-attempt starts from this text. */
+function onStreamSet(id: string, text: string): void {
+  let row = streamElements.get(id)
+  if (!row) {
+    row = document.createElement('div')
+    row.className = 'entry assistant streaming'
+    const body = document.createElement('div')
+    body.className = 'markdown stream-text'
+    row.appendChild(body)
+    logElement.appendChild(row)
+    streamElements.set(id, row)
+  }
+  const body = row.firstElementChild as HTMLElement | null
+  if (body) body.textContent = text
+  if (pinnedToEnd) scrollToEnd()
+}
+
 function removeStream(id: string): void {
   const row = streamElements.get(id)
   if (!row) return
@@ -254,6 +271,7 @@ window.addEventListener('message', (event: MessageEvent) => {
     | { type: 'state'; state: { status: string; detail: string } }
     | { type: 'entry'; entry: Entry }
     | { type: 'stream'; id: string; kind: string; text: string }
+    | { type: 'streamSet'; id: string; text: string }
     | { type: 'streamEnd'; id?: string }
     | { type: 'running'; running: boolean }
     | { type: 'tool'; callId: string; status: 'ok' | 'error'; result?: string }
@@ -284,6 +302,10 @@ window.addEventListener('message', (event: MessageEvent) => {
   }
   if (message.type === 'stream') {
     onStreamDelta(message.id, message.text)
+    return
+  }
+  if (message.type === 'streamSet') {
+    onStreamSet(message.id, message.text)
     return
   }
   if (message.type === 'streamEnd') {

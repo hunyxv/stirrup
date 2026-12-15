@@ -147,8 +147,20 @@ export interface SessionCreateParams {
   permissionPreset?: string
 }
 
+/** The in-progress assistant answer, for a client that joins mid-attempt. */
+export interface LiveStreamState {
+  attemptId: string
+  turn: number
+  step: number
+  /** Next chunk index the bridge will forward; earlier deltas are already in `text`. */
+  nextIndex: number
+  text: string
+}
+
 export interface SessionCreateResult {
   sessionId: string
+  /** Present on resume when an attempt is streaming right now. */
+  stream?: LiveStreamState | null
 }
 
 export interface SessionRefParams {

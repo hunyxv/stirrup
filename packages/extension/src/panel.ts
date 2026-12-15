@@ -216,6 +216,11 @@ export class AgentPanel implements vscode.WebviewViewProvider {
     this.post({ type: 'stream', id, kind, text })
   }
 
+  /** Replace the live text with a baseline (a client that joined mid-attempt). */
+  streamSet(id: string, text: string): void {
+    this.post({ type: 'streamSet', id, text })
+  }
+
   /** Drop the live element (the durable message replaces it, or the attempt died). */
   streamEnd(id?: string): void {
     this.post({ type: 'streamEnd', ...(id ? { id } : {}) })
