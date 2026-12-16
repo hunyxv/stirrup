@@ -22,6 +22,7 @@ type EntryKind =
   | 'sessions'
   | 'checkpoints'
   | 'changes'
+  | 'hunks'
 
 interface ChangedFile {
   path: string
@@ -60,10 +61,31 @@ interface SessionsEntry {
 
 interface CheckpointsEntry {
   turns: Array<{ turn: number; files: number; capturedAt: number; turnEndSeq?: number }>
+  messages?: Array<{ seq: number; turn: number; at: number; preview: string; files: number }>
+}
+
+interface HunkView {
+  index: number
+  state: 'pending' | 'kept' | 'reverted'
+  oldStart: number
+  oldLines: number
+  newStart: number
+  newLines: number
+  lines: string[]
+}
+
+interface HunksEntry {
+  id: string
+  turn: number
+  path: string
+  display: string
+  hunks: HunkView[]
+  message?: string
 }
 
 interface Entry {
   kind: EntryKind
+  hunks?: HunksEntry
   checkpoints?: CheckpointsEntry
   sessions?: SessionsEntry
   question?: QuestionEntry
@@ -281,6 +303,7 @@ window.addEventListener('message', (event: MessageEvent) => {
     | { type: 'running'; running: boolean }
     | { type: 'retry-offer' }
     | { type: 'mentionResults'; requestId: string; items: Array<{ path: string; name: string }> }
+    | { type: 'hunks-update'; entry: HunksEntry }
     | { type: 'tool'; callId: string; status: 'ok' | 'error'; result?: string }
     | { type: 'approval-resolved'; requestId: string; outcome: string }
     | { type: 'question-resolved'; requestId: string; outcome: 'answered' | 'cancelled' }
@@ -313,6 +336,10 @@ window.addEventListener('message', (event: MessageEvent) => {
   }
   if (message.type === 'retry-offer') {
     addEntry({ kind: 'retry' })
+    return
+  }
+  if (message.type === 'hunks-update') {
+    updateHunksCard(message.entry)
     return
   }
   if (message.type === 'mentionResults') {
@@ -486,6 +513,10 @@ function addEntry(entry: Entry): void {
       row.appendChild(wrap)
       break
     }
+    case 'hunks': {
+      row.appendChild(buildHunksCard(entry.hunks))
+      break
+    }
     case 'tool': {
       row.appendChild(buildToolCard(entry))
       break
@@ -531,28 +562,123 @@ function buildCheckpointsCard(entry: CheckpointsEntry | undefined): HTMLElement 
   card.className = 'sessions-card'
   const title = document.createElement('div')
   title.className = 'sessions-title'
-  title.textContent = '可回退的轮次 — 回退会分叉对话并把之后的文件改动改回去'
+  title.textContent = '时间线 — 回到某条消息或某轮结束；回退会分叉对话并把文件改回去'
   card.appendChild(title)
 
+  interface Row {
+    at: number
+    kind: 'turn' | 'message'
+    turn: number
+    seq?: number
+    preview?: string
+    files: number
+  }
+  const rows: Row[] = []
   for (const turn of entry?.turns ?? []) {
+    rows.push({ at: turn.capturedAt, kind: 'turn', turn: turn.turn, files: turn.files })
+  }
+  for (const message of entry?.messages ?? []) {
+    rows.push({ at: message.at, kind: 'message', turn: message.turn, seq: message.seq, preview: message.preview, files: message.files })
+  }
+  rows.sort((a, b) => (b.at || 0) - (a.at || 0))
+
+  for (const item of rows) {
     const row = document.createElement('button')
     row.className = 'session-row'
-    row.title = 'Roll the conversation and the code back to the end of this turn'
-
     const name = document.createElement('span')
     name.className = 'session-title'
-    name.textContent = `第 ${turn.turn} 轮`
-
     const meta = document.createElement('span')
     meta.className = 'session-meta'
-    const when = turn.capturedAt ? new Date(turn.capturedAt).toLocaleString() : ''
-    meta.textContent = [`${turn.files} 文件`, when].filter(Boolean).join(' · ')
+    const when = item.at ? new Date(item.at).toLocaleString() : ''
 
+    if (item.kind === 'turn') {
+      row.title = 'Roll the conversation and the code back to the end of this turn'
+      name.textContent = `⏪ 第 ${item.turn} 轮结束`
+      meta.textContent = [`${item.files} 文件`, when].filter(Boolean).join(' · ')
+    } else {
+      row.title = '回到这条消息：对话 fork 到该消息，文件回到该消息时的内容'
+      const preview = (item.preview ?? '').replace(/\s+/g, ' ').trim()
+      name.textContent = `💬 ${preview || '（工具调用）'}`
+      meta.textContent = [`第 ${item.turn} 轮`, `${item.files} 文件`, when].filter(Boolean).join(' · ')
+    }
     row.append(name, meta)
-    row.addEventListener('click', () => api.postMessage({ type: 'restoreCheckpoint', turn: turn.turn }))
+    row.addEventListener('click', () =>
+      api.postMessage({
+        type: 'restoreCheckpoint',
+        turn: item.turn,
+        ...(item.seq === undefined ? {} : { seq: item.seq }),
+      }),
+    )
     card.appendChild(row)
   }
   return card
+}
+
+/** One file's blocks with per-block Keep/Revert, rendered inside the panel. */
+function buildHunksCard(entry: HunksEntry | undefined): HTMLElement {
+  const card = document.createElement('div')
+  card.className = 'hunks-card'
+  if (!entry) return card
+  card.dataset.hunksId = entry.id
+  const title = document.createElement('div')
+  title.className = 'hunks-title'
+  title.textContent = `${entry.display} · 第 ${entry.turn} 轮${entry.message ? ` · ${entry.message}` : ''}`
+  card.appendChild(title)
+
+  for (const hunk of entry.hunks ?? []) {
+    const header = document.createElement('div')
+    header.className = 'hunk-header'
+    const pos = document.createElement('span')
+    pos.className = 'hunk-pos'
+    pos.textContent = `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@${
+      hunk.state === 'pending' ? '' : hunk.state === 'kept' ? ' · 已保留' : ' · 已还原'
+    }`
+    const actions = document.createElement('span')
+    actions.className = 'hunk-actions'
+
+    const addAction = (label: string, titleText: string, action: 'keepHunk' | 'revertHunk'): void => {
+      const button = document.createElement('button')
+      button.textContent = label
+      button.title = titleText
+      button.addEventListener('click', () => {
+        api.postMessage({
+          type: 'hunkAction',
+          action,
+          turn: entry.turn,
+          path: entry.path,
+          index: hunk.index,
+          hunkId: entry.id,
+        })
+      })
+      actions.appendChild(button)
+    }
+    if (hunk.state !== 'kept') addAction('✓ 保留', '保留这一块的改动', 'keepHunk')
+    if (hunk.state !== 'reverted') addAction('↺ 还原', '把这一块改回本轮开始时的内容', 'revertHunk')
+
+    header.append(pos, actions)
+    card.appendChild(header)
+
+    for (const line of hunk.lines ?? []) {
+      const sign = line.charAt(0)
+      const row = document.createElement('div')
+      row.className = `hunk-line ${sign === '+' ? 'added' : sign === '-' ? 'removed' : 'context'}`
+      const signSpan = document.createElement('span')
+      signSpan.className = 'hunk-sign'
+      signSpan.textContent = sign === ' ' ? ' ' : sign
+      const text = document.createElement('span')
+      text.textContent = line.slice(1)
+      row.append(signSpan, text)
+      card.appendChild(row)
+    }
+  }
+  return card
+}
+
+function updateHunksCard(entry: HunksEntry): void {
+  const existing = logElement.querySelector<HTMLElement>(`.hunks-card[data-hunks-id="${CSS.escape(entry.id)}"]`)
+  if (!existing) return
+  const fresh = buildHunksCard(entry)
+  existing.replaceWith(fresh)
 }
 
 function buildSessionsCard(entry: SessionsEntry | undefined): HTMLElement {
@@ -759,8 +885,9 @@ function buildChangesCard(changes: ChangesEntry | undefined): HTMLElement {
   card.appendChild(summary)
 
   for (const file of changes?.files ?? []) {
-    const row = document.createElement('button')
+    const row = document.createElement('div')
     row.className = 'change-row'
+    row.tabIndex = 0
     row.title = `${file.display} — click to open the diff`
 
     const name = document.createElement('span')
@@ -795,6 +922,15 @@ function buildChangesCard(changes: ChangesEntry | undefined): HTMLElement {
     } else {
       row.append(name, counts)
     }
+    const hunksButton = document.createElement('button')
+    hunksButton.className = 'hunk-open'
+    hunksButton.textContent = '逐块'
+    hunksButton.title = '在这个面板里展开逐块差异与 保留/还原'
+    hunksButton.addEventListener('click', (event) => {
+      event.stopPropagation()
+      api.postMessage({ type: 'openHunks', turn: changes?.turn, path: file.path })
+    })
+    row.appendChild(hunksButton)
     row.addEventListener('click', () => {
       api.postMessage({ type: 'openDiff', path: file.path, turn: changes?.turn })
     })

@@ -263,3 +263,72 @@ test('checkpoint/restore forks the session and rolls back only later turns', asy
     assert.deepEqual(restored.result.files.map((entry) => entry.action), ['written'])
   })
 })
+
+test('message checkpoints capture a file at the assistant message and restore to it', async () => {
+  await withCheckpointBridge(async ({ host, client, sessionId, file }) => {
+    fs.writeFileSync(file, 'A\n')
+    const agent = { id: sessionId }
+
+    // turn 1: the model asks to edit note.txt, the edit runs, then the message.
+    await host.emit('session/event', agent, {
+      seq: 5,
+      type: 'tool/call',
+      data: { turn: 1, step: 1, name: 'edit', arguments: JSON.stringify({ file_path: 'note.txt' }) },
+    })
+    fs.writeFileSync(file, 'B\n')
+    await host.emit('session/event', agent, {
+      seq: 6,
+      type: 'assistant/message',
+      data: { turn: 1, step: 2, message: { content: [{ type: 'text', text: 'edited the note' }] } },
+    })
+
+    // The file changes again in a later message of the same turn.
+    fs.writeFileSync(file, 'C\n')
+    await host.emit('session/event', agent, {
+      seq: 7,
+      type: 'assistant/message',
+      data: { turn: 1, step: 3, message: { content: [{ type: 'text', text: 'changed it again' }] } },
+    })
+
+    const listed = await client.request(3, 'checkpoint/list', { sessionId })
+    const messages = listed.result.messages
+    assert.deepEqual(messages.map((message) => message.seq), [7, 6], 'newest message first')
+    assert.equal(messages[1].preview, 'edited the note')
+    assert.equal(messages[1].turn, 1)
+    assert.equal(messages[1].files, 1)
+
+    // Restoring to message 6 forks at that seq and puts B back.
+    const restored = await client.request(4, 'checkpoint/restore', { sessionId, turn: 1, seq: 6 })
+    assert.equal(restored.result.forked, true)
+    assert.equal(restored.result.messageSeq, 6)
+    assert.equal(fs.readFileSync(file, 'utf8'), 'B\n')
+
+    // Restoring to message 7 gives C.
+    const again = await client.request(5, 'checkpoint/restore', { sessionId, turn: 1, seq: 7 })
+    assert.equal(again.result.messageSeq, 7)
+    assert.equal(fs.readFileSync(file, 'utf8'), 'C\n')
+  })
+})
+
+test('a deleted file is represented by an exists=false message snapshot entry', async () => {
+  await withCheckpointBridge(async ({ host, client, sessionId, file }) => {
+    const agent = { id: sessionId }
+    await host.emit('session/event', agent, {
+      seq: 5,
+      type: 'tool/call',
+      data: { turn: 1, step: 1, name: 'edit', arguments: JSON.stringify({ file_path: 'note.txt' }) },
+    })
+    fs.unlinkSync(file)
+    await host.emit('session/event', agent, {
+      seq: 6,
+      type: 'assistant/message',
+      data: { turn: 1, step: 2, message: { content: [{ type: 'text', text: 'deleted it' }] } },
+    })
+
+    // Recreate it afterwards: restoring to the message must remove it again.
+    fs.writeFileSync(file, 'back\n')
+    const restored = await client.request(3, 'checkpoint/restore', { sessionId, turn: 1, seq: 6 })
+    assert.equal(restored.result.forked, true)
+    assert.equal(fs.existsSync(file), false)
+  })
+})

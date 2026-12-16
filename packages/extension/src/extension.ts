@@ -9,7 +9,7 @@ import { expandMentions } from './mentions'
 import { ReviewUI, type FileReview } from './review-ui'
 import { BridgeClient } from './client'
 import { ContextWatcher, collectEditorContext } from './context'
-import { AgentPanel, type WebviewMessage } from './panel'
+import { AgentPanel, type HunksEntry, type WebviewMessage } from './panel'
 
 let client: BridgeClient | undefined
 let panel: AgentPanel | undefined
@@ -370,7 +370,7 @@ async function handleWebviewMessage(message: WebviewMessage, context: vscode.Ext
       panel?.append('error', 'Cannot restore: no turn was given.')
       return
     }
-    await restoreCheckpoint(message.turn)
+    await restoreCheckpoint(message.turn, typeof message.seq === 'number' ? message.seq : undefined)
     return
   }
 
@@ -489,6 +489,27 @@ async function handleWebviewMessage(message: WebviewMessage, context: vscode.Ext
     return
   }
 
+  if (message.type === 'openHunks') {
+    const target = message.path
+    if (!client?.connected || !sessionId || !target) return
+    try {
+      const entry = await buildHunkEntry(Number(message.turn ?? latestTurn), target)
+      if (entry) panel?.hunks(entry)
+    } catch (error) {
+      panel?.append('error', error instanceof Error ? error.message : String(error))
+    }
+    return
+  }
+
+  if (message.type === 'hunkAction') {
+    const target = message.path
+    const action = message.action
+    if ((action === 'keepHunk' || action === 'revertHunk') && target) {
+      await applyHunkAction(action, Number(message.turn ?? latestTurn), target, Number(message.index ?? 0), message.hunkId)
+    }
+    return
+  }
+
   if (message.type === 'reviewAction') {
     const target = message.path
     const action = message.action
@@ -497,6 +518,15 @@ async function handleWebviewMessage(message: WebviewMessage, context: vscode.Ext
       return
     }
     const turn = Number(message.turn ?? latestTurn)
+
+    if (action === 'keepHunk' || action === 'revertHunk') {
+      if (!target) {
+        panel?.append('error', 'Nothing to resolve: no file was given.')
+        return
+      }
+      await applyHunkAction(action, turn, target, Number(message.index ?? 0), message.hunkId)
+      return
+    }
 
     // Turn-level aggregates. The bridge only touches blocks still pending, so a
     // decision already made in the editor survives this click.
@@ -982,6 +1012,63 @@ async function pickModel(): Promise<void> {
 }
 
 /** List the turns this session can roll back to. */
+let hunkCardSeq = 0
+const pendingHunkCards = new Map<string, string>()
+
+/** Fetch a file's diff and shape it for the panel's per-block card. */
+async function buildHunkEntry(turn: number, path: string, reuseId?: string): Promise<HunksEntry | null> {
+  if (!client?.connected || !sessionId) return null
+  const diff = await client.request('review/diff', { sessionId, turn, path })
+  if (!diff || diff.kind !== 'text' || !Array.isArray(diff.hunks)) {
+    panel?.append('info', `没有可显示的逐块差异：${path}`)
+    return null
+  }
+  const id = reuseId ?? `hunk-${Date.now()}-${++hunkCardSeq}`
+  pendingHunkCards.set(`${turn}::${path}`, id)
+  return {
+    id,
+    turn,
+    path: String(diff.path ?? path),
+    display: String(diff.display ?? path),
+    hunks: diff.hunks.map((/** @type {any} */ hunk, index) => ({
+      index,
+      state: hunk.state ?? 'pending',
+      oldStart: Number(hunk.oldStart ?? 0),
+      oldLines: Number(hunk.oldLines ?? 0),
+      newStart: Number(hunk.newStart ?? 0),
+      newLines: Number(hunk.newLines ?? 0),
+      lines: Array.isArray(hunk.lines) ? hunk.lines : [],
+    })),
+  }
+}
+
+async function applyHunkAction(
+  action: 'keepHunk' | 'revertHunk',
+  turn: number,
+  path: string,
+  index: number,
+  hunkId?: string,
+): Promise<void> {
+  if (!client?.connected || !sessionId) return
+  try {
+    const result =
+      action === 'keepHunk'
+        ? await client.request('review/keepHunk', { sessionId, turn, path, index })
+        : await client.request('review/revertHunk', { sessionId, turn, path, index })
+    if (action === 'revertHunk' && !result.reverted) {
+      panel?.append('error', result.reason ?? 'could not revert this block')
+    }
+    await syncReviewUi()
+    const id = hunkId ?? pendingHunkCards.get(`${turn}::${path}`)
+    if (id) {
+      const entry = await buildHunkEntry(turn, path, id)
+      if (entry) panel?.hunksUpdate(entry)
+    }
+  } catch (error) {
+    panel?.append('error', error instanceof Error ? error.message : String(error))
+  }
+}
+
 async function showCheckpoints(): Promise<void> {
   if (!client?.connected || !sessionId) {
     panel?.append('error', 'Cannot list checkpoints: the bridge is disconnected or no session exists yet.')
@@ -993,11 +1080,11 @@ async function showCheckpoints(): Promise<void> {
   }
   try {
     const listed = await client.request('checkpoint/list', { sessionId })
-    if ((listed.turns ?? []).length === 0) {
+    if ((listed.turns ?? []).length === 0 && (listed.messages ?? []).length === 0) {
       panel?.append('info', 'No checkpoint yet: they are captured when a turn ends.')
       return
     }
-    panel?.checkpoints({ turns: listed.turns })
+    panel?.checkpoints({ turns: listed.turns ?? [], messages: listed.messages ?? [] })
   } catch (error) {
     panel?.append('error', error instanceof Error ? error.message : String(error))
   }
@@ -1007,20 +1094,26 @@ async function showCheckpoints(): Promise<void> {
  * Roll back to the end of `turn`: the conversation is forked (the current
  * session survives) and later turns' file changes are undone.
  */
-async function restoreCheckpoint(turn: number): Promise<void> {
+async function restoreCheckpoint(turn: number, seq?: number): Promise<void> {
   if (!client?.connected || !sessionId) {
     panel?.append('error', 'Cannot restore: the bridge is disconnected or no session exists yet.')
     return
   }
   const confirmed = await vscode.window.showWarningMessage(
-    `回到第 ${turn} 轮：对话会分叉出新的会话（当前会话保留），并把第 ${turn} 轮之后的文件改动改回去。继续？`,
+    seq === undefined
+      ? `回到第 ${turn} 轮：对话会分叉出新的会话（当前会话保留），并把第 ${turn} 轮之后的文件改动改回去。继续？`
+      : `回到这条消息（第 ${turn} 轮）：对话会分叉到这条消息（新会话，当前会话保留），文件回到这条消息时的内容；该轮此后的改动与之后各轮一并撤销。继续？`,
     { modal: true },
     '回退',
   )
   if (confirmed !== '回退') return
 
   try {
-    const result = await client.request('checkpoint/restore', { sessionId, turn })
+    const result = await client.request('checkpoint/restore', {
+      sessionId,
+      turn,
+      ...(seq === undefined ? {} : { seq }),
+    })
     sessionId = result.sessionId
     panel?.clear()
     renderedTurns.clear()
@@ -1036,7 +1129,7 @@ async function restoreCheckpoint(turn: number): Promise<void> {
     const failed = result.files.filter((file) => file.action === 'failed').length
     panel?.append(
       'info',
-      `已回到第 ${turn} 轮：新会话 ${result.sessionId.slice(0, 8)}，` +
+      `已回到${seq === undefined ? `第 ${turn} 轮` : '这条消息'}：新会话 ${result.sessionId.slice(0, 8)}，` +
         `文件 ${written} 个写回${deleted ? `、${deleted} 个删除` : ''}${failed ? `、${failed} 个失败` : ''}`,
     )
     for (const file of result.files.filter((entry) => entry.action === 'failed')) {

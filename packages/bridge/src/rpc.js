@@ -354,7 +354,16 @@ export function createDispatcher({
         reply(errorResponse(id, ERROR_CODES.INVALID_PARAMS, 'checkpoint/restore requires a session this bridge owns'))
         return
       }
-      reply(resultResponse(id, await checkpoints.restore({ sessionId, turn: Number(params?.turn ?? 0) })))
+      reply(
+        resultResponse(
+          id,
+          await checkpoints.restore({
+            sessionId,
+            turn: Number(params?.turn ?? 0),
+            ...(params?.seq === undefined ? {} : { seq: Number(params.seq) }),
+          }),
+        ),
+      )
       return
     }
 

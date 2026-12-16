@@ -357,6 +357,8 @@ export interface ReviewRejectResult {
 export interface CheckpointRestoreParams {
   sessionId: string
   turn: number
+  /** Restore to this assistant message (fork at its seq) instead of a turn end. */
+  seq?: number
 }
 
 export interface CheckpointRestoreResult {
@@ -367,6 +369,18 @@ export interface CheckpointRestoreResult {
   files: Array<{ path: string; action: 'written' | 'deleted' | 'failed'; reason?: string }>
   /** True when the conversation was forked rather than reused. */
   forked: boolean
+  /** Set when the restore targeted a message checkpoint. */
+  messageSeq?: number
+}
+
+export interface CheckpointMessage {
+  seq: number
+  turn: number
+  at: number
+  /** Visible text head of the assistant message. */
+  preview: string
+  /** Files whose content was captured at this message. */
+  files: number
 }
 
 export interface CheckpointTurn {
@@ -380,6 +394,8 @@ export interface CheckpointTurn {
 export interface CheckpointListResult {
   sessionId: string
   turns: CheckpointTurn[]
+  /** One entry per assistant message that had file edits to capture. */
+  messages: CheckpointMessage[]
 }
 
 // ---------------------------------------------------------------------------

@@ -17,6 +17,7 @@ import { createDispatcher } from './src/rpc.js'
 import { createHistoryStore } from './src/history.js'
 import { createQuestionBroker } from './src/questions.js'
 import { createCheckpointService } from './src/checkpoint.js'
+import { createMessageCheckpointer } from './src/message-checkpoints.js'
 import { createSnapshotStore } from './src/snapshots.js'
 import { createScopedSetup, readPresets } from './src/sessions.js'
 import { createReviewService } from './src/review.js'
@@ -87,6 +88,11 @@ export function apply(ctx, config = {}) {
 
     const history = createHistoryStore({ dir: paths.dir, log: options.log })
     const snapshots = createSnapshotStore({ dir: paths.dir, log: options.log, review })
+    const messageCheckpoints = createMessageCheckpointer({
+      dir: paths.dir,
+      log: options.log,
+      cwdOf: (sessionId) => history.meta(sessionId)?.cwd ?? null,
+    })
     /** @param {Record<string, unknown>} state */
     const writeState = (state) => {
       try {
@@ -120,8 +126,13 @@ export function apply(ctx, config = {}) {
       history,
       agentPreset: options.agentPreset,
       onWorkspaceChanges: (sessionId, seq, data) => review.remember(sessionId, seq, data),
+      onToolCall: (sessionId, name, argumentsRaw) => messageCheckpoints.noteToolCall(sessionId, name, argumentsRaw),
+      onAssistantMessage: (sessionId, seq, turn, data) => {
+        messageCheckpoints.capture(sessionId, seq, turn, data)
+      },
       // Snapshot the turn's files while the recorder still has the comparison.
       onTurnEnd: (sessionId, turn, seq) => {
+        messageCheckpoints.endTurn(sessionId)
         if (turn > 0) {
           void snapshots
             .capture(sessionId, turn, seq)
@@ -134,6 +145,7 @@ export function apply(ctx, config = {}) {
       ctx,
       log: options.log,
       snapshots,
+      messages: messageCheckpoints,
       sessions,
       resolveModel: () => sessions.modelRoute(),
       setupFor: async (childSessionId) =>

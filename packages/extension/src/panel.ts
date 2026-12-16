@@ -23,6 +23,7 @@ export type EntryKind =
   | 'sessions'
   | 'checkpoints'
   | 'changes'
+  | 'hunks'
 
 export interface QuestionEntry {
   requestId: string
@@ -42,6 +43,26 @@ export interface SessionsEntry {
 
 export interface CheckpointsEntry {
   turns: Array<{ turn: number; files: number; capturedAt: number; turnEndSeq?: number }>
+  messages?: Array<{ seq: number; turn: number; at: number; preview: string; files: number }>
+}
+
+export interface HunkView {
+  index: number
+  state: 'pending' | 'kept' | 'reverted'
+  oldStart: number
+  oldLines: number
+  newStart: number
+  newLines: number
+  lines: string[]
+}
+
+export interface HunksEntry {
+  id: string
+  turn: number
+  path: string
+  display: string
+  hunks: HunkView[]
+  message?: string
 }
 
 export interface ChangesEntry {
@@ -67,6 +88,8 @@ export interface Entry {
   checkpoints?: CheckpointsEntry
   /** changes entries only */
   changes?: ChangesEntry
+  /** hunks entries only */
+  hunks?: HunksEntry
   callId?: string
   name?: string
   args?: string
@@ -107,12 +130,20 @@ export interface WebviewMessage {
     | 'retry'
     | 'insertCode'
     | 'queryMentions'
+    | 'openHunks'
+    | 'hunkAction'
   text?: string
   /** insertCode */
   code?: string
   language?: string
   /** queryMentions */
   query?: string
+  /** hunkAction: the card that asked */
+  hunkId?: string
+  /** hunkAction */
+  index?: number
+  /** restoreCheckpoint: message checkpoint (assistant message seq) */
+  seq?: number
   /** prompt only: attached images, each base64 without the data: prefix. */
   images?: PromptImage[]
   requestId?: string
@@ -120,7 +151,7 @@ export interface WebviewMessage {
   /** openDiff / reviewAction only */
   path?: string
   turn?: number
-  action?: 'accept' | 'reject' | 'keep-all' | 'revert-all'
+  action?: 'accept' | 'reject' | 'keep-all' | 'revert-all' | 'keepHunk' | 'revertHunk'
   /** question only */
   answers?: Array<{ id: string; selected: string[]; custom?: string }>
   cancelled?: boolean
@@ -232,6 +263,14 @@ export class AgentPanel implements vscode.WebviewViewProvider {
   /** Append live text to the in-progress answer for this attempt. */
   streamDelta(id: string, kind: string, text: string): void {
     this.post({ type: 'stream', id, kind, text })
+  }
+
+  hunks(entry: HunksEntry): void {
+    this.post({ type: 'entry', entry: { kind: 'hunks', hunks: entry } })
+  }
+
+  hunksUpdate(entry: HunksEntry): void {
+    this.post({ type: 'hunks-update', entry })
   }
 
   /** A collapsible reasoning block (durable message, not the live stream). */
@@ -364,6 +403,24 @@ export class AgentPanel implements vscode.WebviewViewProvider {
   .tok-str { color: var(--vscode-symbolIcon-stringForeground, #ce9178); }
   .tok-num { color: var(--vscode-symbolIcon-numberForeground, #b5cea8); }
   .tok-com { color: var(--vscode-descriptionForeground); font-style: italic; }
+  .hunks-card {
+    border: 1px solid var(--vscode-panel-border); border-radius: 4px; margin: 4px 0; padding: 6px 8px;
+  }
+  .hunks-title { font-size: 11px; color: var(--vscode-descriptionForeground); margin-bottom: 4px; word-break: break-all; }
+  .hunk-header { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-top: 8px; }
+  .hunk-header .hunk-pos { font-family: var(--vscode-editor-font-family); font-size: 11px; color: var(--vscode-descriptionForeground); }
+  .hunk-actions button {
+    background: none; border: 1px solid var(--vscode-panel-border); border-radius: 4px;
+    color: inherit; cursor: pointer; font-size: 11px; padding: 1px 6px; margin-left: 4px;
+  }
+  .hunk-actions button:hover { background: var(--vscode-list-hoverBackground); }
+  .hunk-line {
+    font-family: var(--vscode-editor-font-family); font-size: 11.5px; line-height: 1.45;
+    white-space: pre-wrap; word-break: break-word; padding: 0 2px;
+  }
+  .hunk-line.added { background: rgba(40, 160, 40, .16); }
+  .hunk-line.removed { background: rgba(200, 40, 40, .16); }
+  .hunk-sign { display: inline-block; width: 10px; opacity: .65; user-select: none; }
   .retry-row { display: flex; gap: 8px; align-items: center; }
   .retry-row button {
     background: var(--vscode-button-background); color: var(--vscode-button-foreground);
@@ -529,6 +586,11 @@ export class AgentPanel implements vscode.WebviewViewProvider {
     background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground);
   }
   .change-row.resolved { opacity: .55; }
+  .hunk-open {
+    margin-left: auto; flex: none; background: none; border: 1px solid var(--vscode-panel-border);
+    border-radius: 4px; color: inherit; cursor: pointer; font-family: inherit; font-size: 11px; padding: 0 5px;
+  }
+  .hunk-open:hover { background: var(--vscode-list-hoverBackground); }
   .change-state { flex: none; font-size: 10px; }
   .change-plus { color: #3fb950; }
   .change-minus { color: #f85149; }

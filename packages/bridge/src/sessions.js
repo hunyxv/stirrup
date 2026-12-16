@@ -39,6 +39,8 @@ import crypto from 'node:crypto'
  * @property {string | null} [agentPreset]
  * @property {(sessionId: string, seq: number, data: unknown) => void} [onWorkspaceChanges]
  * @property {(sessionId: string, turn: number, seq: number) => void} [onTurnEnd]
+ * @property {(sessionId: string, name: string, argumentsRaw: unknown) => void} [onToolCall]
+ * @property {(sessionId: string, seq: number, turn: number, data: unknown) => void} [onAssistantMessage]
  */
 
 /**
@@ -55,6 +57,8 @@ export function createSessionService({
   agentPreset = 'standard',
   onWorkspaceChanges,
   onTurnEnd,
+  onToolCall,
+  onAssistantMessage,
 }) {
   /** @type {Map<string, any>} sessionId -> AgentHandle */
   const owned = new Map()
@@ -201,6 +205,22 @@ export function createSessionService({
               onTurnEnd?.(sessionId, Number(/** @type {any} */ (event.data)?.turn ?? 0), seq)
             } catch (error) {
               log('warn', `could not snapshot turn: ${String(error)}`)
+            }
+          }
+          if (event?.type === 'tool/call') {
+            try {
+              const data = /** @type {any} */ (event.data)
+              onToolCall?.(sessionId, String(data?.name ?? ''), data?.arguments)
+            } catch (error) {
+              log('warn', `could not record tool call: ${String(error)}`)
+            }
+          }
+          if (event?.type === 'assistant/message') {
+            try {
+              const data = /** @type {any} */ (event.data)
+              onAssistantMessage?.(sessionId, seq, Number(data?.turn ?? 0), data)
+            } catch (error) {
+              log('warn', `could not checkpoint message: ${String(error)}`)
             }
           }
           broadcast({

@@ -208,6 +208,11 @@ export function createHistoryStore({ dir, log }) {
       }
     },
 
+    /** @param {string} sessionId @returns {any} */
+    meta(sessionId) {
+      return readMeta(sessionId)
+    },
+
     /** @param {string} sessionId */
     remember(sessionId, meta = {}) {
       try {
